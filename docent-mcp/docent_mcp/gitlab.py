@@ -50,28 +50,49 @@ def get(path, **query):
 
 
 class IncompletePaginationError(RuntimeError):
-    """GitLab had more pages than the client is allowed to fetch in one call."""
+    """GitLab pagination could not be completed safely (too many pages, or an invalid page/header)."""
 
-    def __init__(self, path, fetched, next_page=None):
+    def __init__(self, path, fetched, next_page=None, reason="truncated_pagination"):
         self.path = path
         self.fetched = fetched
         self.next_page = next_page
-        super().__init__(f"incomplete GitLab listing for {path}: {fetched} items fetched, more pages exist")
+        self.reason = reason
+        if reason == "invalid_pagination":
+            message = f"invalid GitLab pagination for {path} after {fetched} items (next page {next_page!r})"
+        else:
+            message = f"incomplete GitLab listing for {path}: {fetched} items fetched, more pages exist"
+        super().__init__(message)
 
 
 def _pages(path, stop=None, **query):
     """Fetch pages newest-first until `stop(item)` matches or GitLab has no more pages.
 
-    Raises IncompletePaginationError when MAX_PAGES is reached with pages still left and `stop` didn't
-    match: silently returning a prefix would make the caller treat partial data as complete.
+    Raises IncompletePaginationError when MAX_PAGES is reached with pages still left, or when GitLab
+    returns an invalid page or X-Next-Page header: silently returning a prefix would make the caller
+    treat partial data as complete. Non-list pages raise ValueError.
     """
     items, page = [], 1
     while page and page <= MAX_PAGES:
         data, headers = get(path, per_page=100, page=page, **query)
+        if not isinstance(data, list):
+            raise ValueError(f"GitLab returned an invalid page for {path}")
         items.extend(data)
         if stop is not None and any(stop(item) for item in data):
             return items
-        page = int(headers.get("X-Next-Page") or 0)
+        raw_next = headers.get("X-Next-Page") if hasattr(headers, "get") else None
+        if raw_next in (None, ""):
+            page = 0
+            break
+        try:
+            next_page = int(raw_next)
+        except (TypeError, ValueError):
+            raise IncompletePaginationError(path, len(items), raw_next, reason="invalid_pagination") from None
+        if next_page == 0:
+            page = 0
+            break
+        if next_page < 0 or next_page <= page:
+            raise IncompletePaginationError(path, len(items), next_page, reason="invalid_pagination")
+        page = next_page
     if page:
         raise IncompletePaginationError(path, len(items), page)
     return items

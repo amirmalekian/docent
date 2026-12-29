@@ -108,7 +108,7 @@ def _incomplete(exc, project=None, iid=None):
                 endpoint, where, exc.fetched, exc.next_page)
     return {
         "ref": ref, "project": project, "iid": iid, "endpoint": endpoint,
-        "reason": "incomplete_pagination", "fetched": exc.fetched, "next_page": exc.next_page,
+        "reason": exc.reason, "fetched": exc.fetched, "next_page": exc.next_page,
         "message": str(exc),
     }
 

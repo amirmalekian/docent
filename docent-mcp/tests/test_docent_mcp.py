@@ -770,7 +770,28 @@ def test_pagination():
             gitlab.get_recent("recent-too-many", stop=lambda n: False)
             raise AssertionError("expected IncompletePaginationError")
         except gitlab.IncompletePaginationError as exc:
-            assert exc.fetched == gitlab.MAX_PAGES
+            assert exc.fetched == gitlab.MAX_PAGES and exc.reason == "truncated_pagination"
+
+        # invalid headers never loop or look complete
+        for bad in ("not-a-number", "-1", "1", "0x2"):
+            pages[("bad-header", 1)] = ([1], {"X-Next-Page": bad})
+            try:
+                gitlab.get_all("bad-header")
+                raise AssertionError(f"expected IncompletePaginationError for {bad!r}")
+            except gitlab.IncompletePaginationError as exc:
+                assert exc.reason == "invalid_pagination" and exc.fetched == 1, bad
+
+        # "0" is GitLab's way of saying there is no next page
+        pages[("zero-next", 1)] = ([1], {"X-Next-Page": "0"})
+        assert gitlab.get_all("zero-next") == [1]
+
+        # a non-list page is rejected instead of being treated as items
+        pages[("bad-page", 1)] = ({"not": "a list"}, {"X-Next-Page": ""})
+        try:
+            gitlab.get_all("bad-page")
+            raise AssertionError("expected ValueError")
+        except ValueError as exc:
+            assert "invalid page" in str(exc)
     finally:
         gitlab.get = real
 
@@ -857,7 +878,7 @@ def test_note_pagination_and_event_windows():
         result = server.mr_events(since)
         assert result["events"] == []
         assert sorted(i["project"] for i in result["incomplete"]) == ["demo/other", "demo/review-test"]
-        assert all(i["endpoint"] == "merge_requests" and i["reason"] == "incomplete_pagination"
+        assert all(i["endpoint"] == "merge_requests" and i["reason"] == "truncated_pagination"
                    and i["fetched"] == 1000 and i["ref"] is None for i in result["incomplete"])
     finally:
         gitlab.get, gitlab.get_all = real_get, real_get_all
@@ -1383,7 +1404,7 @@ def test_oversized_mr_isolation():
         assert by_ref["demo/other!2"]["brief"] is not None and "brief_incomplete" not in by_ref["demo/other!2"]
         assert by_ref["demo/other!1"]["brief"] is None
         assert by_ref["demo/other!1"]["brief_incomplete"]["endpoint"] == "notes"
-        assert by_ref["demo/other!1"]["brief_incomplete"]["reason"] == "incomplete_pagination"
+        assert by_ref["demo/other!1"]["brief_incomplete"]["reason"] == "truncated_pagination"
         # no thread reply for MR 2 because its discussions listing is incomplete; the comment still notifies
         assert not any(e["kind"] == "replied" for e in result["events"])
         incomplete = {(i["ref"], i["endpoint"]) for i in result["incomplete"]}
