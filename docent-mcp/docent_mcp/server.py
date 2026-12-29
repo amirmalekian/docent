@@ -517,8 +517,9 @@ def _brief(details):
 def mr_readiness(project: str, iid: int, caller: str = "", caller_proof: str = "") -> dict:
     """Whether one MR is ready for review and ready to merge, from GitLab data only.
 
-    Returns separate review_readiness and merge_readiness decisions, deterministic blockers and
-    warnings, pipeline, mergeability, approvals, discussions, change indicators and
+    Returns separate review_readiness and merge_readiness decisions, deterministic blockers,
+    warnings and informational notes, pipeline, mergeability, approvals, reviewer states
+    (including reviewers who requested changes), discussions, change indicators and
     data_completeness. Unavailable, unsupported or partial data is reported explicitly and is
     never treated as satisfied. `project` is the full path, e.g. group/repo.
     (`caller*` are filled in by Hermes; leave empty.)

@@ -20,9 +20,21 @@ _PIPELINE_STATUS = {
 }
 _KNOWN_PIPELINE = set(_PIPELINE_STATUS.values())
 _DETAILED_MERGEABLE = {"mergeable"}
-_PENDING_MERGE_CHECKS = {"checking", "unchecked"}
+# GitLab is still computing mergeability in these states; they are not blockers yet.
+_PENDING_MERGE_CHECKS = {"checking", "unchecked", "preparing", "approvals_syncing"}
 _CONFLICT_MERGE_STATUS = {"conflict", "cannot_be_merged"}
 _MERGEABLE_MERGE_STATUS = {"can_be_merged"}
+# A blocking GitLab detailed_merge_status already explained by one of our own blockers.
+_DETAILED_COVERED_BY = {
+    "conflict": {"merge_conflicts"},
+    "not_open": {"mr_not_open"},
+    "draft_status": {"draft_mr"},
+    "discussions_not_resolved": {"unresolved_discussions"},
+    "not_approved": {"approvals_insufficient"},
+    "requested_changes": {"changes_requested"},
+    "ci_must_pass": {"pipeline_failed", "pipeline_canceled"},
+    "ci_still_running": {"pipeline_running", "pipeline_pending"},
+}
 
 
 def _issue(code, message, **evidence):
@@ -56,12 +68,24 @@ def _approvals(status, reason=None, required=None, received=None, satisfied=None
             "satisfied": satisfied, "reason": reason}
 
 
+def _reviewers(status, reason=None, total=None, requested_changes=None, items=None):
+    return {"state": status, "total": total, "requested_changes": requested_changes,
+            "items": items, "reason": reason}
+
+
 def parse_approvals(data):
-    """Approval counts from GitLab's /approvals response."""
+    """Approval counts from GitLab's /approvals response.
+
+    GitLab Community Edition has no approval rules and omits `approvals_required`: its response reports
+    `approved`, `approved_by`, `user_can_approve` and `user_has_approved`. That expected shape is
+    `not_configured` (reason `not_supported`), not malformed data; a response missing both the field and
+    that evidence is still malformed.
+    """
     if not isinstance(data, dict):
         return _approvals("partial", "invalid_response")
     approved = data.get("approved_by")
-    required = _int_or_none(data.get("approvals_required"))
+    has_required = "approvals_required" in data
+    required = _int_or_none(data.get("approvals_required")) if has_required else None
     if required is not None and required < 0:
         required = None
     received, malformed = None, False
@@ -78,10 +102,42 @@ def parse_approvals(data):
             received = len(approvers)
     else:
         malformed = True
-    if malformed or required is None or received is None:
+    if malformed or received is None:
         return _approvals("partial", "malformed_fields",
                           required=required, received=None if malformed else received)
+    if not has_required:
+        if isinstance(data.get("approved"), bool):  # GitLab Community Edition response shape
+            return _approvals("not_configured", "not_supported", received=received)
+        return _approvals("partial", "malformed_fields", received=received)
+    if required is None:
+        return _approvals("partial", "malformed_fields", received=received)
     return _approvals("available", None, required, received, received >= required)
+
+
+def parse_reviewers(data):
+    """Reviewer states from GitLab's /reviewers response.
+
+    `requested_changes` is a reviewer state even when GitLab still reports the MR as mergeable
+    (on GitLab Free, requested changes does not block mergeability), so it is checked separately.
+    """
+    if not isinstance(data, list):
+        return _reviewers("unavailable", "invalid_response")
+    items, malformed = [], 0
+    for entry in data:
+        if not isinstance(entry, dict):
+            malformed += 1
+            continue
+        user = entry.get("user")
+        username = user.get("username") if isinstance(user, dict) else None
+        state = entry.get("state")
+        if not isinstance(username, str) or not username or not isinstance(state, str) or not state:
+            malformed += 1
+            continue
+        items.append({"username": username, "state": state})
+    requested = sorted({i["username"] for i in items if i["state"] == "requested_changes"})
+    return _reviewers("partial" if malformed else "available",
+                      "malformed_entries" if malformed else None,
+                      total=len(items), requested_changes=requested, items=items)
 
 
 def parse_discussions(data):
@@ -165,14 +221,23 @@ def parse_pipeline(mr):
     if pipeline is None:
         if malformed:
             return {"status": "unknown", "raw_status": None, "id": None, "url": None,
-                    "reason": "invalid_response"}
-        return {"status": "no_pipeline", "raw_status": None, "id": None, "url": None, "reason": None}
+                    "detail": None, "yaml_errors": None, "reason": "invalid_response"}
+        return {"status": "no_pipeline", "raw_status": None, "id": None, "url": None,
+                "detail": None, "yaml_errors": None, "reason": None}
     raw = _str_or_none(pipeline.get("status"))
     status = _PIPELINE_STATUS.get(raw, "unknown") if raw else "unknown"
+    detailed = pipeline.get("detailed_status")
+    detail = None
+    if isinstance(detailed, dict):
+        detail = next((v.strip() for k in ("text", "label", "tooltip")
+                       if isinstance((v := detailed.get(k)), str) and v.strip()), None)
+    yaml_errors = pipeline.get("yaml_errors")
+    yaml_errors = yaml_errors.strip() if isinstance(yaml_errors, str) and yaml_errors.strip() else None
     return {
         "status": status, "raw_status": raw,
         "id": _int_or_none(pipeline.get("id")),
         "url": _str_or_none(pipeline.get("web_url")),
+        "detail": detail, "yaml_errors": yaml_errors,
         "reason": None if status != "unknown" else ("missing_status" if raw is None else "unrecognized_status"),
     }
 
@@ -207,29 +272,6 @@ def parse_mergeability(mr):
     }
 
 
-def _get_all_complete(path):
-    """Read a list endpoint page by page, reporting rather than hiding incomplete pagination."""
-    items, page = [], 1
-    while page and page <= gitlab.MAX_PAGES:
-        current = page
-        data, headers = gitlab.get(path, per_page=100, page=page)
-        if not isinstance(data, list):
-            raise ValueError("GitLab returned an invalid page")
-        items.extend(data)
-        next_page = headers.get("X-Next-Page") if hasattr(headers, "get") else None
-        if next_page in (None, ""):
-            return items, None
-        try:
-            page = int(next_page)
-        except (TypeError, ValueError):
-            return items, "invalid_pagination"
-        if page < 0 or (page and page <= current):
-            return items, "invalid_pagination"
-    if page:
-        return items, "truncated_pagination"
-    return items, None
-
-
 def _fetch_approvals(path):
     try:
         data, _ = gitlab.get(f"{path}/approvals")
@@ -242,33 +284,58 @@ def _fetch_approvals(path):
     return parse_approvals(data)
 
 
+def _fetch_reviewers(path):
+    try:
+        data, _ = gitlab.get(f"{path}/reviewers")
+    except urllib.error.HTTPError as exc:
+        return _reviewers("unavailable", _failure_reason(exc))
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        return _reviewers("unavailable", _failure_reason(exc))
+    return parse_reviewers(data)
+
+
+def _pagination_failure(exc):
+    """A shared gitlab.get_all pagination error as an explicit unavailable/partial reason."""
+    return "partial" if exc.reason == "truncated_pagination" else "unavailable", exc.reason
+
+
 def _fetch_discussions(path):
     try:
-        data, incomplete = _get_all_complete(f"{path}/discussions")
+        data = gitlab.get_all(f"{path}/discussions")
+    except gitlab.IncompletePaginationError as exc:
+        state, reason = _pagination_failure(exc)
+        return {"state": state, "total": None, "unresolved": None, "all_resolved": None, "reason": reason}
     except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ValueError) as exc:
         return {"state": "unavailable", "total": None, "unresolved": None, "all_resolved": None,
                 "reason": _failure_reason(exc)}
-    if incomplete:
-        return {"state": "partial" if incomplete == "truncated_pagination" else "unavailable",
-                "total": None, "unresolved": None, "all_resolved": None, "reason": incomplete}
     return parse_discussions(data)
 
 
 def _fetch_changes(path):
     try:
-        data, incomplete = _get_all_complete(f"{path}/diffs")
+        data = gitlab.get_all(f"{path}/diffs")
+    except gitlab.IncompletePaginationError as exc:
+        state, reason = _pagination_failure(exc)
+        return {"state": state, "total_files": None, "added": None, "modified": None, "deleted": None,
+                "sensitive_paths": None, "migration_paths": None, "test_paths": None, "reason": reason}
     except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ValueError) as exc:
         return {"state": "unavailable", "total_files": None, "added": None, "modified": None, "deleted": None,
                 "sensitive_paths": None, "migration_paths": None, "test_paths": None,
                 "reason": _failure_reason(exc)}
-    if incomplete:
-        return {"state": "partial" if incomplete == "truncated_pagination" else "unavailable",
-                "total_files": None, "added": None, "modified": None, "deleted": None,
-                "sensitive_paths": None, "migration_paths": None, "test_paths": None, "reason": incomplete}
     return parse_changes(data)
 
 
-def evaluate(project, iid, mr, pipeline, mergeability, approvals, discussions, changes):
+def _positively_mergeable(mergeability):
+    """True only when GitLab positively reports the merge request as mergeable."""
+    if mergeability["pending_check"] or mergeability["conflicts"] is not False:
+        return False
+    detailed = mergeability["detailed_merge_status"]
+    if detailed:
+        return detailed in _DETAILED_MERGEABLE
+    return mergeability["merge_status"] in _MERGEABLE_MERGE_STATUS
+
+
+def evaluate(project, iid, mr, pipeline, mergeability, approvals, discussions, changes, reviewers):
     """Build the structured readiness report from already-fetched, normalized inputs."""
     state = mr["state"]
     draft = mr.get("draft")
@@ -277,15 +344,22 @@ def evaluate(project, iid, mr, pipeline, mergeability, approvals, discussions, c
     if not isinstance(draft, bool):
         draft = None
 
-    warnings = []
+    warnings, notes = [], []
     if draft is None:
         warnings.append(_issue("draft_status_unknown", "GitLab did not report whether the merge request is a draft."))
 
     # Pipeline evidence.
     pipeline_status = pipeline["status"]
     pipeline_evidence = {"status": pipeline_status, "raw_status": pipeline.get("raw_status")}
+    for key in ("detail", "yaml_errors"):
+        if pipeline.get(key):
+            pipeline_evidence[key] = pipeline[key]
     if pipeline_status == "failed":
-        pipeline_blocker = _issue("pipeline_failed", "The latest pipeline failed.", **pipeline_evidence)
+        gitlab_reason = pipeline.get("yaml_errors") or pipeline.get("detail")
+        message = "The latest pipeline failed."
+        if gitlab_reason and gitlab_reason.lower() != "failed":
+            message = f"The latest pipeline failed: {gitlab_reason}"
+        pipeline_blocker = _issue("pipeline_failed", message, **pipeline_evidence)
     elif pipeline_status == "canceled":
         pipeline_blocker = _issue("pipeline_canceled", "The latest pipeline was canceled.", **pipeline_evidence)
     elif pipeline_status == "running":
@@ -295,7 +369,14 @@ def evaluate(project, iid, mr, pipeline, mergeability, approvals, discussions, c
     else:
         pipeline_blocker = None
     if pipeline_status == "no_pipeline":
-        warnings.append(_issue("pipeline_missing", "No pipeline is reported for the merge request.", **pipeline_evidence))
+        if _positively_mergeable(mergeability):
+            # A project without CI can still be mergeable; missing pipeline is informational then.
+            notes.append(_issue("pipeline_missing",
+                                "No pipeline is reported for the merge request; GitLab reports it mergeable.",
+                                **pipeline_evidence))
+        else:
+            warnings.append(_issue("pipeline_missing", "No pipeline is reported for the merge request.",
+                                   **pipeline_evidence))
     elif pipeline_status == "unknown":
         warnings.append(_issue("pipeline_unknown", "The latest pipeline status is unavailable or unrecognized.",
                                **pipeline_evidence))
@@ -322,15 +403,37 @@ def evaluate(project, iid, mr, pipeline, mergeability, approvals, discussions, c
             approval_blocker = _issue("approvals_insufficient", "Required approvals have not been received.",
                                       received=approvals["received"], required=approvals["required"])
     elif approvals["state"] == "not_configured":
-        warnings.append(_issue("approvals_not_configured",
-                               "The approvals endpoint is not available; approval status is unknown.",
-                               reason=approvals["reason"]))
+        if approvals["reason"] == "not_supported":
+            # GitLab Community Edition has no approval rules; GitLab's mergeable status remains authoritative.
+            notes.append(_issue("approvals_not_configured",
+                                "GitLab did not report approval requirements (Community Edition); "
+                                "approval rules are not configured.",
+                                reason=approvals["reason"]))
+        else:
+            warnings.append(_issue("approvals_not_configured",
+                                   "The approvals endpoint is not available; approval status is unknown.",
+                                   reason=approvals["reason"]))
     elif approvals["state"] == "partial":
         warnings.append(_issue("approvals_partial", "GitLab returned incomplete approval information.",
                                reason=approvals["reason"]))
     else:
         warnings.append(_issue("approvals_unavailable", "Approval information could not be retrieved.",
                                reason=approvals["reason"]))
+
+    # Reviewer evidence. GitLab Free can report mergeable while a reviewer requested changes.
+    reviewer_blocker = None
+    if reviewers["requested_changes"]:
+        names = ", ".join(reviewers["requested_changes"])
+        evidence = {"reviewers": reviewers["requested_changes"]}
+        if detailed == "requested_changes":
+            evidence["detailed_merge_status"] = detailed
+        reviewer_blocker = _issue("changes_requested", f"Changes were requested by {names}.", **evidence)
+    if reviewers["state"] == "partial":
+        warnings.append(_issue("reviewers_partial", "GitLab returned incomplete reviewer information.",
+                               reason=reviewers["reason"]))
+    elif reviewers["state"] == "unavailable":
+        warnings.append(_issue("reviewers_unavailable", "Reviewer information could not be retrieved.",
+                               reason=reviewers["reason"]))
 
     # Discussion evidence.
     discussion_blocker = None
@@ -366,15 +469,24 @@ def evaluate(project, iid, mr, pipeline, mergeability, approvals, discussions, c
         merge_blockers.append(pipeline_blocker)
     if approval_blocker:
         merge_blockers.append(approval_blocker)
+    if reviewer_blocker:
+        merge_blockers.append(reviewer_blocker)
     if discussion_blocker:
         merge_blockers.append(discussion_blocker)
 
     # GitLab may know a blocking reason (e.g. requested changes, rebase required, broken status) that
-    # no other signal covers. Never report ready while GitLab says the MR is not mergeable.
-    if detailed and detailed not in ("mergeable", *_PENDING_MERGE_CHECKS) and not merge_blockers:
-        merge_blockers.append(_issue("mergeability_blocked",
-                                     f"GitLab reports detailed_merge_status={detailed!r}.",
-                                     detailed_merge_status=detailed))
+    # no other signal covers. Surface it even when other blockers exist, without duplicating a cause
+    # a specific blocker already explains (attach it as evidence there instead).
+    if detailed and detailed not in ("mergeable", *_PENDING_MERGE_CHECKS):
+        covered = _DETAILED_COVERED_BY.get(detailed, set())
+        matching = [b for b in merge_blockers if b["code"] in covered]
+        if matching:
+            for blocker in matching:
+                blocker.setdefault("evidence", {})["detailed_merge_status"] = detailed
+        else:
+            merge_blockers.append(_issue("mergeability_blocked",
+                                         f"GitLab reports detailed_merge_status={detailed!r}.",
+                                         detailed_merge_status=detailed))
 
     review = {"status": "ready", "reasons": []}
     if review_blockers:
@@ -394,14 +506,19 @@ def evaluate(project, iid, mr, pipeline, mergeability, approvals, discussions, c
         "pipeline": pipeline_status,
         "mergeability": mergeability["state"],
         "approvals": approvals["state"],
+        "reviewers": reviewers["state"],
         "discussions": discussions["state"],
         "changes": changes["state"],
     }
+    approvals_complete = {"available"}
+    if approvals["state"] == "not_configured" and approvals["reason"] == "not_supported":
+        approvals_complete.add("not_configured")  # Community Edition: expected, not missing data
     complete = {
         "merge_request": {"available"},
         "pipeline": _KNOWN_PIPELINE | {"no_pipeline"},
         "mergeability": {"available"},
-        "approvals": {"available"},
+        "approvals": approvals_complete,
+        "reviewers": {"available"},
         "discussions": {"available"},
         "changes": {"available", "empty"},
     }
@@ -426,10 +543,12 @@ def evaluate(project, iid, mr, pipeline, mergeability, approvals, discussions, c
         "pipeline": pipeline,
         "mergeability": mergeability,
         "approvals": approvals,
+        "reviewers": reviewers,
         "discussions": discussions,
         "changes": changes,
         "blockers": merge_blockers,
         "warnings": warnings,
+        "notes": notes,
         "data_completeness": data_completeness,
     }
 
@@ -445,5 +564,5 @@ def analyze(project, iid, allowed):
         raise ValueError("GitLab merge request response is missing state")
     return evaluate(
         project, iid, mr, parse_pipeline(mr), parse_mergeability(mr),
-        _fetch_approvals(path), _fetch_discussions(path), _fetch_changes(path),
+        _fetch_approvals(path), _fetch_discussions(path), _fetch_changes(path), _fetch_reviewers(path),
     )

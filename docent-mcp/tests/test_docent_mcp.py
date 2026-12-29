@@ -727,6 +727,7 @@ def _ready_mr(**updates):
 
 _READY_APPROVALS = {"approvals_required": 1, "approvals_left": 0,
                     "approved_by": [{"user": {"username": "bob"}}]}
+_READY_REVIEWERS = [{"user": {"username": "bob"}, "state": "approved"}]
 _READY_DISCUSSIONS = [{"notes": [
     {"body": "nit", "resolvable": True, "resolved": True},
     {"body": "thanks", "resolvable": False, "resolved": False},
@@ -735,13 +736,15 @@ _READY_DIFFS = [{"old_path": "src/app.py", "new_path": "src/app.py",
                  "new_file": False, "deleted_file": False, "renamed_file": False, "diff": "+x"}]
 
 
-def _readiness(mr=None, approvals=_USE_DEFAULT, discussions=_USE_DEFAULT, diffs=_USE_DEFAULT):
+def _readiness(mr=None, approvals=_USE_DEFAULT, discussions=_USE_DEFAULT, diffs=_USE_DEFAULT,
+               reviewers=_USE_DEFAULT):
     from docent_mcp import server
 
     mr = _ready_mr() if mr is None else mr
     approvals = _READY_APPROVALS if approvals is _USE_DEFAULT else approvals
     discussions = _READY_DISCUSSIONS if discussions is _USE_DEFAULT else discussions
     diffs = _READY_DIFFS if diffs is _USE_DEFAULT else diffs
+    reviewers = _READY_REVIEWERS if reviewers is _USE_DEFAULT else reviewers
 
     def get(path, **q):
         if path == _READINESS_PATH:
@@ -752,6 +755,10 @@ def _readiness(mr=None, approvals=_USE_DEFAULT, discussions=_USE_DEFAULT, diffs=
             if isinstance(approvals, Exception):
                 raise approvals
             return approvals, {}
+        if path == f"{_READINESS_PATH}/reviewers":
+            if isinstance(reviewers, Exception):
+                raise reviewers
+            return reviewers, {}
         if path == f"{_READINESS_PATH}/discussions":
             if isinstance(discussions, Exception):
                 raise discussions
@@ -762,16 +769,13 @@ def _readiness(mr=None, approvals=_USE_DEFAULT, discussions=_USE_DEFAULT, diffs=
             return diffs, {}
         raise AssertionError(f"unexpected GET {path}")
 
-    def unused_get_all(*args, **kwargs):
-        raise AssertionError("readiness must paginate with GET so truncation is detectable")
-
-    real = gitlab.get, gitlab.get_all
-    gitlab.get, gitlab.get_all = get, unused_get_all
+    real = gitlab.get
+    gitlab.get = get  # readiness paginates through the shared gitlab.get_all implementation
     try:
         return server.mr_readiness(project="demo/review-test", iid=42, caller="alice",
                                    caller_proof=server.sign("alice"))
     finally:
-        gitlab.get, gitlab.get_all = real
+        gitlab.get = real
 
 
 def _codes(items):
@@ -798,11 +802,13 @@ def test_readiness_ready_and_review_vs_merge():
     }
     assert report["review_readiness"] == {"status": "ready", "reasons": []}
     assert report["merge_readiness"] == {"status": "ready", "reasons": []}
-    assert report["blockers"] == [] and report["warnings"] == []
+    assert report["blockers"] == [] and report["warnings"] == [] and report["notes"] == []
     assert report["pipeline"]["status"] == "passed" and report["pipeline"]["raw_status"] == "success"
     assert report["mergeability"]["conflicts"] is False and report["mergeability"]["state"] == "available"
     assert report["approvals"] == {"state": "available", "required": 1, "received": 1, "remaining": 0,
                                    "satisfied": True, "reason": None}
+    assert report["reviewers"] == {"state": "available", "total": 1, "requested_changes": [],
+                                   "items": [{"username": "bob", "state": "approved"}], "reason": None}
     assert report["discussions"]["state"] == "available"
     assert report["discussions"]["unresolved"] == 0 and report["discussions"]["all_resolved"] is True
     assert report["changes"]["total_files"] == 1 and report["changes"]["modified"] == 1
@@ -865,16 +871,32 @@ def test_readiness_pipeline_states():
             assert report["blockers"] == [] and _codes(report["warnings"]) == [code], raw
         assert ("pipeline" in report["data_completeness"]["incomplete_sources"]) is incomplete, raw
 
+    # A project without CI: when GitLab positively reports mergeable, a missing pipeline is only a note.
     report = _readiness(mr=_ready_mr(head_pipeline=None))
     assert report["pipeline"]["status"] == "no_pipeline"
     assert report["review_readiness"]["status"] == "ready"
+    assert report["merge_readiness"]["status"] == "ready"
+    assert report["blockers"] == [] and report["warnings"] == []
+    assert _codes(report["notes"]) == ["pipeline_missing"]
+    assert report["data_completeness"]["complete"] is True
+
+    # ...but a missing pipeline is still a warning (unknown) when GitLab does not say mergeable.
+    for update in ({"detailed_merge_status": "checking"}, {"detailed_merge_status": "ci_must_pass"}):
+        report = _readiness(mr=_ready_mr(head_pipeline=None, **update))
+        assert report["merge_readiness"]["status"] != "ready", update
+        assert "pipeline_missing" in _codes(report["warnings"]), update
+        assert "pipeline_missing" not in _codes(report["notes"]), update
+    mr = _ready_mr(head_pipeline=None)
+    for key in ("has_conflicts", "merge_status", "detailed_merge_status"):
+        del mr[key]
+    report = _readiness(mr=mr)
     assert report["merge_readiness"]["status"] == "unknown"
-    assert report["blockers"] == [] and _codes(report["warnings"]) == ["pipeline_missing"]
-    assert report["data_completeness"]["complete"] is True  # absence of a pipeline is known, but not a passed check
+    assert "pipeline_missing" in _codes(report["warnings"])
 
     report = _readiness(mr=_ready_mr(head_pipeline="broken"))
     assert report["pipeline"]["status"] == "unknown" and report["pipeline"]["reason"] == "invalid_response"
     assert report["merge_readiness"]["status"] == "unknown"
+    assert _codes(report["warnings"]) == ["pipeline_unknown"]
 
 
 def test_readiness_conflicts_and_mergeability():
@@ -904,6 +926,15 @@ def test_readiness_conflicts_and_mergeability():
     assert report["merge_readiness"]["status"] == "unknown"
     assert _codes(report["warnings"]) == ["mergeability_checking"]
     assert "mergeability" in report["data_completeness"]["incomplete_sources"]
+
+    # Temporary GitLab merge states belong with "checking", not as blockers.
+    for temporary in ("preparing", "approvals_syncing", "unchecked"):
+        report = _readiness(mr=_ready_mr(detailed_merge_status=temporary))
+        assert report["mergeability"]["pending_check"] is True, temporary
+        assert report["mergeability"]["state"] == "partial", temporary
+        assert report["merge_readiness"]["status"] == "unknown", temporary
+        assert report["blockers"] == [] and _codes(report["warnings"]) == ["mergeability_checking"], temporary
+        assert "mergeability" in report["data_completeness"]["incomplete_sources"], temporary
 
     mr = _ready_mr()
     for key in ("has_conflicts", "merge_status", "detailed_merge_status"):
@@ -961,6 +992,174 @@ def test_readiness_approvals():
         assert report["merge_readiness"]["status"] == "unknown", malformed
         assert _codes(report["warnings"]) == ["approvals_partial"], malformed
         assert "approvals" in report["data_completeness"]["incomplete_sources"], malformed
+
+
+def test_readiness_reviewers_requested_changes():
+    # GitLab Free-like: detailed_merge_status stays mergeable while a reviewer requested changes.
+    reviewers = [
+        {"user": {"username": "alice"}, "state": "approved"},
+        {"user": {"username": "carol"}, "state": "requested_changes"},
+        {"user": {"username": "dave"}, "state": "reviewed"},
+    ]
+    report = _readiness(reviewers=reviewers)
+    assert report["review_readiness"]["status"] == "ready"  # review happened; merge is what is blocked
+    assert report["merge_readiness"]["status"] == "not_ready"
+    assert _codes(report["blockers"]) == ["changes_requested"]
+    blocker = report["blockers"][0]
+    assert blocker["evidence"] == {"reviewers": ["carol"]}
+    assert "carol" in blocker["message"]
+    assert report["reviewers"]["state"] == "available"
+    assert report["reviewers"]["requested_changes"] == ["carol"]
+    assert report["reviewers"]["total"] == 3
+    assert report["warnings"] == [] and report["notes"] == []
+    assert report["data_completeness"]["complete"] is True
+    assert report["mergeability"]["detailed_merge_status"] == "mergeable"
+
+    # Multiple reviewers requesting changes are all identified.
+    report = _readiness(reviewers=[
+        {"user": {"username": "zed"}, "state": "requested_changes"},
+        {"user": {"username": "carol"}, "state": "requested_changes"},
+        {"user": {"username": "bob"}, "state": "approved"},
+    ])
+    assert report["reviewers"]["requested_changes"] == ["carol", "zed"]
+    assert report["blockers"][0]["evidence"] == {"reviewers": ["carol", "zed"]}
+
+    # Other reviewer states do not block by themselves.
+    report = _readiness(reviewers=[
+        {"user": {"username": "bob"}, "state": "approved"},
+        {"user": {"username": "carol"}, "state": "review_started"},
+        {"user": {"username": "dave"}, "state": "reviewed"},
+    ])
+    assert report["reviewers"]["requested_changes"] == []
+    assert report["merge_readiness"]["status"] == "ready"
+
+    # Partial/malformed reviewer data is explicit and never a silent pass.
+    report = _readiness(reviewers=[{"user": {"username": "carol"}, "state": "requested_changes"},
+                                   {"user": {}}, None, {"user": {"username": "x"}}])
+    assert report["reviewers"]["state"] == "partial" and report["reviewers"]["reason"] == "malformed_entries"
+    assert report["reviewers"]["requested_changes"] == ["carol"]  # known feedback is not suppressed
+    assert _codes(report["blockers"]) == ["changes_requested"]
+    assert _codes(report["warnings"]) == ["reviewers_partial"]
+    assert report["merge_readiness"]["status"] == "not_ready"
+    assert report["data_completeness"]["incomplete_sources"] == ["reviewers"]
+
+    report = _readiness(reviewers=[{"user": {"username": "bob"}}, None])
+    assert report["reviewers"]["state"] == "partial" and report["reviewers"]["requested_changes"] == []
+    assert report["blockers"] == [] and _codes(report["warnings"]) == ["reviewers_partial"]
+    assert report["merge_readiness"]["status"] == "unknown"
+
+    # Unavailable reviewer information: explicit warning, merge readiness cannot be confirmed.
+    for failure, reason in (
+        (urllib.error.HTTPError("https://gitlab.example", 500, "Error", None, None), "http_500"),
+        (urllib.error.HTTPError("https://gitlab.example", 404, "Not Found", None, None), "http_404"),
+        (urllib.error.URLError("reviewers down"), "connection_error"),
+        ({}, "invalid_response"),
+    ):
+        report = _readiness(reviewers=failure)
+        assert report["reviewers"]["state"] == "unavailable", failure
+        assert report["reviewers"]["reason"] == reason, failure
+        assert report["reviewers"]["requested_changes"] is None, failure
+        assert report["merge_readiness"]["status"] == "unknown", failure
+        assert _codes(report["warnings"]) == ["reviewers_unavailable"], failure
+        assert report["data_completeness"]["incomplete_sources"] == ["reviewers"], failure
+
+    # Even when /reviewers fails, GitLab's own requested_changes reason is not hidden.
+    report = _readiness(mr=_ready_mr(detailed_merge_status="requested_changes"), reviewers={})
+    assert _codes(report["blockers"]) == ["mergeability_blocked"]
+    assert report["blockers"][0]["evidence"] == {"detailed_merge_status": "requested_changes"}
+
+
+def test_readiness_community_edition_approvals():
+    ce = {"approved": False, "approved_by": [], "user_can_approve": True, "user_has_approved": False}
+    report = _readiness(approvals=ce)
+    assert report["approvals"] == {"state": "not_configured", "required": None, "received": 0,
+                                   "remaining": None, "satisfied": None, "reason": "not_supported"}
+    assert report["review_readiness"]["status"] == "ready"
+    assert report["merge_readiness"]["status"] == "ready"  # GitLab mergeable stays authoritative
+    assert report["blockers"] == [] and report["warnings"] == []
+    assert _codes(report["notes"]) == ["approvals_not_configured"]
+    assert report["data_completeness"]["complete"] is True
+    assert report["data_completeness"]["sources"]["approvals"] == "not_configured"
+
+    # CE with an existing approval still reports the count, but invents no required count.
+    ce_approved = {"approved": True, "approved_by": [{"user": {"username": "bob"}}],
+                   "user_can_approve": True, "user_has_approved": False}
+    report = _readiness(approvals=ce_approved)
+    assert report["approvals"]["state"] == "not_configured" and report["approvals"]["received"] == 1
+    assert report["approvals"]["required"] is None and report["approvals"]["satisfied"] is None
+    assert report["merge_readiness"]["status"] == "ready"
+
+    # CE on an MR GitLab does not report mergeable: other evidence still decides.
+    report = _readiness(mr=_ready_mr(detailed_merge_status="not_approved"), approvals=ce)
+    assert report["merge_readiness"]["status"] == "not_ready"
+    assert _codes(report["blockers"]) == ["mergeability_blocked"]
+
+    # Configured approvals still block when insufficient.
+    report = _readiness(approvals={"approvals_required": 2, "approved_by": [{"user": {"username": "bob"}}]})
+    assert report["approvals"]["state"] == "available" and report["approvals"]["satisfied"] is False
+    assert _codes(report["blockers"]) == ["approvals_insufficient"]
+
+    # Malformed responses are still partial/unavailable, not not_configured.
+    for malformed in ({"approved_by": []}, {"approvals_required": 1}, {"approved": "yes", "approved_by": []},
+                      {"approved": False, "approved_by": "bad"}, []):
+        report = _readiness(approvals=malformed)
+        assert report["approvals"]["state"] == "partial", malformed
+        assert report["merge_readiness"]["status"] == "unknown", malformed
+        assert "approvals" in report["data_completeness"]["incomplete_sources"], malformed
+
+    report = _readiness(approvals=urllib.error.HTTPError("https://gitlab.example", 500, "Error", None, None))
+    assert report["approvals"]["state"] == "unavailable" and report["merge_readiness"]["status"] == "unknown"
+    report = _readiness(approvals=urllib.error.HTTPError("https://gitlab.example", 404, "Not Found", None, None))
+    assert report["approvals"]["state"] == "not_configured" and report["approvals"]["reason"] == "http_404"
+    assert report["merge_readiness"]["status"] == "unknown"
+    assert _codes(report["warnings"]) == ["approvals_not_configured"]
+    assert report["data_completeness"]["incomplete_sources"] == ["approvals"]
+
+
+def test_readiness_surfaces_gitlab_reasons():
+    # Pipeline failure carries GitLab's own YAML error / status detail when provided.
+    mr = _ready_mr(head_pipeline={"id": 8, "status": "failed",
+                                  "yaml_errors": "jobs:test: needs 'jobs:build'",
+                                  "detailed_status": {"text": "Failed"}})
+    report = _readiness(mr=mr)
+    assert report["pipeline"]["yaml_errors"] == "jobs:test: needs 'jobs:build'"
+    assert report["pipeline"]["detail"] == "Failed"
+    assert _codes(report["blockers"]) == ["pipeline_failed"]
+    assert "jobs:test" in report["blockers"][0]["message"]
+    assert report["blockers"][0]["evidence"]["yaml_errors"] == "jobs:test: needs 'jobs:build'"
+
+    # When GitLab provides no extra reason, none is invented.
+    report = _readiness(mr=_ready_mr(head_pipeline={"id": 8, "status": "failed"}))
+    assert report["pipeline"]["detail"] is None and report["pipeline"]["yaml_errors"] is None
+    assert report["blockers"][0]["message"] == "The latest pipeline failed."
+    assert "yaml_errors" not in report["blockers"][0]["evidence"]
+
+    # Pipeline failed + GitLab says changes were requested: GitLab's reason is shown too, not hidden.
+    report = _readiness(mr=_ready_mr(head_pipeline={"id": 8, "status": "failed"},
+                                     detailed_merge_status="requested_changes"), reviewers=[])
+    assert _codes(report["blockers"]) == ["pipeline_failed", "mergeability_blocked"]
+    assert report["blockers"][1]["evidence"] == {"detailed_merge_status": "requested_changes"}
+    assert report["mergeability"]["detailed_merge_status"] == "requested_changes"
+
+    # When the reviewer blocker already explains it, GitLab's reason is attached as evidence there.
+    report = _readiness(mr=_ready_mr(head_pipeline={"id": 8, "status": "failed"},
+                                     detailed_merge_status="requested_changes"),
+                        reviewers=[{"user": {"username": "carol"}, "state": "requested_changes"}])
+    assert _codes(report["blockers"]) == ["pipeline_failed", "changes_requested"]
+    assert report["blockers"][1]["evidence"] == {"reviewers": ["carol"],
+                                                 "detailed_merge_status": "requested_changes"}
+
+    # A blocking status not covered by another signal is still a blocker alongside existing ones.
+    report = _readiness(mr=_ready_mr(head_pipeline={"id": 8, "status": "failed"},
+                                     detailed_merge_status="need_rebase"))
+    assert _codes(report["blockers"]) == ["pipeline_failed", "mergeability_blocked"]
+    assert report["blockers"][1]["evidence"] == {"detailed_merge_status": "need_rebase"}
+
+    # A covered status does not duplicate the same cause as a second blocker.
+    report = _readiness(mr=_ready_mr(head_pipeline={"id": 8, "status": "failed"},
+                                     detailed_merge_status="ci_must_pass"))
+    assert _codes(report["blockers"]) == ["pipeline_failed"]
+    assert report["blockers"][0]["evidence"]["detailed_merge_status"] == "ci_must_pass"
 
 
 def test_readiness_discussions():
@@ -1110,30 +1309,31 @@ def test_readiness_read_only_endpoints():
     requested = []
 
     def get(path, **q):
-        if q:
-            assert q == {"per_page": 100, "page": 1}
+        if path.endswith("/discussions") or path.endswith("/diffs"):
+            assert q == {"per_page": 100, "page": 1}  # shared paginated helper
+        else:
+            assert not q
         requested.append(path)
         if path == _READINESS_PATH:
             return _ready_mr(), {}
         if path == f"{_READINESS_PATH}/approvals":
             return _READY_APPROVALS, {}
+        if path == f"{_READINESS_PATH}/reviewers":
+            return _READY_REVIEWERS, {}
         if path == f"{_READINESS_PATH}/discussions":
             return _READY_DISCUSSIONS, {}
         assert path == f"{_READINESS_PATH}/diffs"
         return _READY_DIFFS, {}
 
-    def unused_get_all(*args, **kwargs):
-        raise AssertionError("readiness must not use the silently truncating helper")
-
-    real = gitlab.get, gitlab.get_all
-    gitlab.get, gitlab.get_all = get, unused_get_all
+    real = gitlab.get
+    gitlab.get = get  # gitlab.get_all stays real and paginates through this mock
     try:
         server.mr_readiness(project="demo/review-test", iid=42, caller="alice",
                             caller_proof=server.sign("alice"))
     finally:
-        gitlab.get, gitlab.get_all = real
+        gitlab.get = real
     assert sorted(requested) == sorted([
-        _READINESS_PATH, f"{_READINESS_PATH}/approvals",
+        _READINESS_PATH, f"{_READINESS_PATH}/approvals", f"{_READINESS_PATH}/reviewers",
         f"{_READINESS_PATH}/discussions", f"{_READINESS_PATH}/diffs",
     ])
 
@@ -1152,6 +1352,8 @@ def test_readiness_pagination_completeness():
             return _ready_mr(), {}
         if path == f"{_READINESS_PATH}/approvals":
             return _READY_APPROVALS, {}
+        if path == f"{_READINESS_PATH}/reviewers":
+            return _READY_REVIEWERS, {}
         if path == f"{_READINESS_PATH}/diffs":
             return _READY_DIFFS, {}
         if path == f"{_READINESS_PATH}/discussions":
@@ -1159,13 +1361,13 @@ def test_readiness_pagination_completeness():
             return pages[q["page"]]
         raise AssertionError(path)
 
-    real = gitlab.get, gitlab.get_all
-    gitlab.get, gitlab.get_all = get_multi, lambda *a, **k: (_ for _ in ()).throw(AssertionError())
+    real = gitlab.get
+    gitlab.get = get_multi  # real get_all reuses the shared bounded pagination
     try:
         report = server.mr_readiness(project="demo/review-test", iid=42, caller="alice",
                                      caller_proof=server.sign("alice"))
     finally:
-        gitlab.get, gitlab.get_all = real
+        gitlab.get = real
     assert calls == [1, 2]
     assert report["discussions"]["state"] == "available"
     assert report["discussions"]["total"] == 2 and report["discussions"]["unresolved"] == 1
@@ -1178,18 +1380,20 @@ def test_readiness_pagination_completeness():
             return _ready_mr(), {}
         if path == f"{_READINESS_PATH}/approvals":
             return _READY_APPROVALS, {}
+        if path == f"{_READINESS_PATH}/reviewers":
+            return _READY_REVIEWERS, {}
         if path == f"{_READINESS_PATH}/discussions":
             return [], {"X-Next-Page": str(q["page"] + 1)}
         if path == f"{_READINESS_PATH}/diffs":
             return _READY_DIFFS, {}
         raise AssertionError(path)
 
-    gitlab.get, gitlab.get_all = get_truncated, lambda *a, **k: (_ for _ in ()).throw(AssertionError())
+    gitlab.get = get_truncated
     try:
         report = server.mr_readiness(project="demo/review-test", iid=42, caller="alice",
                                      caller_proof=server.sign("alice"))
     finally:
-        gitlab.get, gitlab.get_all = real
+        gitlab.get = real
     assert report["discussions"] == {
         "state": "partial", "total": None, "unresolved": None, "all_resolved": None,
         "reason": "truncated_pagination",
@@ -1206,6 +1410,8 @@ def test_readiness_pagination_completeness():
             return _ready_mr(), {}
         if path == f"{_READINESS_PATH}/approvals":
             return _READY_APPROVALS, {}
+        if path == f"{_READINESS_PATH}/reviewers":
+            return _READY_REVIEWERS, {}
         if path == f"{_READINESS_PATH}/discussions":
             pages_ok += 1
             if q["page"] < gitlab.MAX_PAGES:
@@ -1215,12 +1421,12 @@ def test_readiness_pagination_completeness():
             return _READY_DIFFS, {}
         raise AssertionError(path)
 
-    gitlab.get, gitlab.get_all = get_exact_cap, lambda *a, **k: (_ for _ in ()).throw(AssertionError())
+    gitlab.get = get_exact_cap
     try:
         report = server.mr_readiness(project="demo/review-test", iid=42, caller="alice",
                                      caller_proof=server.sign("alice"))
     finally:
-        gitlab.get, gitlab.get_all = real
+        gitlab.get = real
     assert pages_ok == gitlab.MAX_PAGES
     assert report["discussions"]["state"] == "available"
     assert report["discussions"]["total"] == gitlab.MAX_PAGES
@@ -1231,6 +1437,8 @@ def test_readiness_pagination_completeness():
             return _ready_mr(), {}
         if path == f"{_READINESS_PATH}/approvals":
             return _READY_APPROVALS, {}
+        if path == f"{_READINESS_PATH}/reviewers":
+            return _READY_REVIEWERS, {}
         if path == f"{_READINESS_PATH}/discussions":
             if q["page"] == 1:
                 return [{"notes": []}], {"X-Next-Page": "2"}
@@ -1239,12 +1447,12 @@ def test_readiness_pagination_completeness():
             return _READY_DIFFS, {}
         raise AssertionError(path)
 
-    gitlab.get, gitlab.get_all = get_failed_page, lambda *a, **k: (_ for _ in ()).throw(AssertionError())
+    gitlab.get = get_failed_page
     try:
         report = server.mr_readiness(project="demo/review-test", iid=42, caller="alice",
                                      caller_proof=server.sign("alice"))
     finally:
-        gitlab.get, gitlab.get_all = real
+        gitlab.get = real
     assert report["discussions"]["state"] == "unavailable"
     assert report["discussions"]["reason"] == "http_500"
     assert report["merge_readiness"]["status"] == "unknown"
@@ -1256,18 +1464,20 @@ def test_readiness_pagination_completeness():
             return _ready_mr(), {}
         if path == f"{_READINESS_PATH}/approvals":
             return _READY_APPROVALS, {}
+        if path == f"{_READINESS_PATH}/reviewers":
+            return _READY_REVIEWERS, {}
         if path == f"{_READINESS_PATH}/discussions":
             return _READY_DISCUSSIONS, {}
         if path == f"{_READINESS_PATH}/diffs":
             return _READY_DIFFS, {"X-Next-Page": str(q["page"] + 1)}
         raise AssertionError(path)
 
-    gitlab.get, gitlab.get_all = get_truncated_diffs, lambda *a, **k: (_ for _ in ()).throw(AssertionError())
+    gitlab.get = get_truncated_diffs
     try:
         report = server.mr_readiness(project="demo/review-test", iid=42, caller="alice",
                                      caller_proof=server.sign("alice"))
     finally:
-        gitlab.get, gitlab.get_all = real
+        gitlab.get = real
     assert report["changes"]["state"] == "partial"
     assert report["changes"]["reason"] == "truncated_pagination"
     assert report["changes"]["total_files"] is None
@@ -1281,18 +1491,20 @@ def test_readiness_pagination_completeness():
                 return _ready_mr(), {}
             if path == f"{_READINESS_PATH}/approvals":
                 return _READY_APPROVALS, {}
+            if path == f"{_READINESS_PATH}/reviewers":
+                return _READY_REVIEWERS, {}
             if path == f"{_READINESS_PATH}/discussions":
                 return [{"notes": []}], {"X-Next-Page": header}
             if path == f"{_READINESS_PATH}/diffs":
                 return _READY_DIFFS, {}
             raise AssertionError(path)
 
-        gitlab.get, gitlab.get_all = get_bad_header, lambda *a, **k: (_ for _ in ()).throw(AssertionError())
+        gitlab.get = get_bad_header
         try:
             report = server.mr_readiness(project="demo/review-test", iid=42, caller="alice",
                                          caller_proof=server.sign("alice"))
         finally:
-            gitlab.get, gitlab.get_all = real
+            gitlab.get = real
         assert report["discussions"]["reason"] == "invalid_pagination", header
         assert report["discussions"]["state"] == "unavailable", header
         assert report["merge_readiness"]["status"] == "unknown", header
@@ -1302,18 +1514,20 @@ def test_readiness_pagination_completeness():
             return _ready_mr(), {}
         if path == f"{_READINESS_PATH}/approvals":
             return _READY_APPROVALS, {}
+        if path == f"{_READINESS_PATH}/reviewers":
+            return _READY_REVIEWERS, {}
         if path == f"{_READINESS_PATH}/discussions":
             return {"not": "a list"}, {}
         if path == f"{_READINESS_PATH}/diffs":
             return _READY_DIFFS, {}
         raise AssertionError(path)
 
-    gitlab.get, gitlab.get_all = get_bad_page, lambda *a, **k: (_ for _ in ()).throw(AssertionError())
+    gitlab.get = get_bad_page
     try:
         report = server.mr_readiness(project="demo/review-test", iid=42, caller="alice",
                                      caller_proof=server.sign("alice"))
     finally:
-        gitlab.get, gitlab.get_all = real
+        gitlab.get = real
     assert report["discussions"]["state"] == "unavailable"
     assert report["discussions"]["reason"] == "invalid_response"
 
