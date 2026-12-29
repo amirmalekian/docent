@@ -30,6 +30,8 @@ MAX_DIFF_CHARS = 40_000
 MAX_NOTE_CHARS = 2_000
 SUMMARY_DIFF_CHARS = 12_000
 SUMMARY_DESCRIPTION_CHARS = 6_000
+# Each /events request covers at most this much time, so a stale cursor catches up in bounded steps.
+MAX_EVENTS_WINDOW = timedelta(hours=1)
 PENDING_STATES = {"unreviewed", "review_started", "unapproved"}
 # GitLab calls run in parallel, but no more than this at once (also bounds load on GitLab).
 POOL = ThreadPoolExecutor(int(os.environ.get("GITLAB_CONCURRENCY", "8")))
@@ -58,7 +60,7 @@ def tool(fn):
         started, error = time.monotonic(), None
         try:
             return fn(**kwargs)
-        except (PermissionError, ValueError, urllib.error.HTTPError) as exc:
+        except (PermissionError, ValueError, urllib.error.HTTPError, gitlab.IncompletePaginationError) as exc:
             error = f"{type(exc).__name__}: {exc}"
             raise ToolError(str(exc)) from exc  # expected: the model may tell the person why
         except Exception as exc:
@@ -79,7 +81,8 @@ def sign(caller):
 
 def authorize(caller, caller_proof):
     """Projects `caller` may read. Hermes' docent-identity hook stamps and signs the caller; the model can't."""
-    if not caller or not hmac.compare_digest(caller_proof or "", sign(caller)):
+    if not caller or not isinstance(caller_proof, str) or not hmac.compare_digest(
+            caller_proof.encode(), sign(caller).encode()):
         raise PermissionError("unverified caller")
     projects = people.ACCESS.get(caller)
     if not projects:
@@ -91,16 +94,123 @@ def _now():
     return datetime.now(timezone.utc)
 
 
+def _incomplete(exc, project=None, iid=None):
+    """Machine-readable record for an MR or project skipped because GitLab pagination was incomplete.
+
+    Skipped data is never presented as complete: the record is returned in the response's `incomplete`
+    list and logged. The exception is deterministic, so retrying the same window would fail identically;
+    future changes to the MR (within a paginatable window) are still processed normally.
+    """
+    endpoint = exc.path.rsplit("/", 1)[-1]
+    ref = f"{project}!{iid}" if iid is not None else None
+    where = ref or f"project {project}"
+    log.warning("incomplete %s listing for %s (%d items fetched, next page %s)",
+                endpoint, where, exc.fetched, exc.next_page)
+    return {
+        "ref": ref, "project": project, "iid": iid, "endpoint": endpoint,
+        "reason": exc.reason, "fetched": exc.fetched, "next_page": exc.next_page,
+        "message": str(exc),
+    }
+
+
+DIFF_AVAILABLE = "available"
+DIFF_EMPTY = "empty"
+DIFF_COLLAPSED = "collapsed"
+DIFF_TOO_LARGE = "too_large"
+DIFF_MISSING = "missing"
+DIFF_STATUSES = (DIFF_AVAILABLE, DIFF_EMPTY, DIFF_COLLAPSED, DIFF_TOO_LARGE, DIFF_MISSING)
+# Any file whose content GitLab did not fully return must not be represented as reviewed.
+DIFF_UNAVAILABLE = {DIFF_COLLAPSED, DIFF_TOO_LARGE, DIFF_MISSING}
+DIFF_PLACEHOLDERS = {
+    DIFF_COLLAPSED: "(diff omitted by GitLab: collapsed)",
+    DIFF_TOO_LARGE: "(diff omitted by GitLab: too large)",
+    DIFF_MISSING: "(diff omitted by GitLab: missing)",
+}
+
+
+def _diff_state(d):
+    """How much of this file's diff GitLab returned."""
+    if d.get("too_large"):
+        return DIFF_TOO_LARGE
+    if d.get("collapsed"):
+        return DIFF_COLLAPSED
+    if not isinstance(d.get("diff"), str):
+        return DIFF_MISSING
+    return DIFF_AVAILABLE if d["diff"] else DIFF_EMPTY
+
+
+def _diff_items(mr_path, path=""):
+    """Selected diffs with explicit availability; unavailable bodies are placeholders, never invented content."""
+    items = []
+    for d in gitlab.get_all(f"{mr_path}/diffs"):
+        old = d.get("old_path") or d.get("new_path") or ""
+        new = d.get("new_path") or old
+        if path and path not in (new, old):
+            continue
+        status = _diff_state(d)
+        raw = d["diff"] if isinstance(d.get("diff"), str) else ""
+        items.append({
+            "old_path": old,
+            "new_path": new,
+            "status": status,
+            "raw": raw,
+            "body": raw if status in (DIFF_AVAILABLE, DIFF_EMPTY) else DIFF_PLACEHOLDERS[status],
+        })
+    return items
+
+
+def _render_diff(items):
+    return "\n".join(f"--- {i['old_path']}\n+++ {i['new_path']}\n{i['body']}" for i in items)
+
+
+def _diff_completeness(statuses, unavailable_files, path="", truncated=False, limit=None):
+    """Machine-readable completeness for files/diff data; missing info is never reported as complete."""
+    statuses = list(statuses)
+    unavailable_files = list(unavailable_files)
+    if not statuses:
+        state = "not_found" if path else "empty"
+    elif len(unavailable_files) == len(statuses):
+        state = "unavailable"
+    elif unavailable_files:
+        state = "partial"
+    elif truncated:
+        state = "truncated"
+    else:
+        state = "complete"
+    return {
+        "state": state,
+        "complete": state == "complete",
+        "truncated": bool(truncated),
+        "limit": limit if truncated else None,
+        "requested_path": path or None,
+        "unavailable_files": unavailable_files,
+        "files_by_status": {s: statuses.count(s) for s in DIFF_STATUSES if statuses.count(s)},
+    }
+
+
+def _diff_info(items, path="", truncated=False, limit=None):
+    return _diff_completeness(
+        [i["status"] for i in items],
+        [i["new_path"] for i in items if i["status"] in DIFF_UNAVAILABLE],
+        path=path,
+        truncated=truncated,
+        limit=limit,
+    )
+
+
 def _files(mr_path):
     files = []
     for d in gitlab.get_all(f"{mr_path}/diffs"):
-        lines = d.get("diff", "").splitlines()
+        raw = d["diff"] if isinstance(d.get("diff"), str) else ""
+        lines = raw.splitlines()
+        status = _diff_state(d)
         files.append({
             "path": d["new_path"],
             "old_path": d["old_path"] if d["old_path"] != d["new_path"] else None,
             "added": sum(1 for line in lines if line.startswith("+")),
             "removed": sum(1 for line in lines if line.startswith("-")),
-            "diff_omitted": bool(d.get("too_large") or d.get("collapsed")),
+            "diff_status": status,
+            "diff_omitted": status in DIFF_UNAVAILABLE,
         })
     return files
 
@@ -181,39 +291,64 @@ def _facts(project, mr_path, mr, reviewers):
     }
 
 
+def _project_mrs(project, allowed, **query):
+    """Open MRs of one allowed project (pagination is bounded per project, never instance-wide)."""
+    return gitlab.get_all(f"projects/{gitlab.check_project(project, allowed)}/merge_requests", state="opened", **query)
+
+
 def _open_mrs(projects, **query):
-    """[(project, mr)] for open MRs in `projects`, one list call per project, in parallel."""
+    """([(project, mr)], [incomplete]) for open MRs in `projects`, one list call per project, in parallel.
+
+    A project whose listing exceeds MAX_PAGES is skipped and reported instead of failing the others.
+    """
     def one(project):
-        return [(project, mr) for mr in gitlab.get_all(
-            f"projects/{gitlab.check_project(project, projects)}/merge_requests", state="opened", **query)]
-    return [item for items in POOL.map(one, projects) for item in items]
+        try:
+            return [(project, mr) for mr in _project_mrs(project, projects, **query)], None
+        except gitlab.IncompletePaginationError as exc:
+            return [], _incomplete(exc, project=project)
+
+    results = list(POOL.map(one, projects))
+    return [item for items, _ in results for item in items], [inc for _, inc in results if inc]
 
 
 def _pending(projects, reviewer=""):
-    if reviewer:  # one instance-wide call: a person reviews few MRs, wherever they are
-        mrs = [(gitlab.project_of(mr), mr) for mr in gitlab.get_all(
-            "merge_requests", scope="all", state="opened", reviewer_username=reviewer)]
-        mrs = [(project, mr) for project, mr in mrs if project in projects]
+    """([facts], [incomplete]) for open, non-draft MRs waiting for review."""
+    incomplete = []
+    if reviewer:  # one call per allowed project: MRs in projects outside the allow-list are never fetched
+        def listing(project):
+            try:
+                return [(project, mr) for mr in _project_mrs(project, projects, reviewer_username=reviewer)], None
+            except gitlab.IncompletePaginationError as exc:
+                return [], _incomplete(exc, project=project)
+
+        results = list(POOL.map(listing, projects))
+        mrs = [item for items, _ in results for item in items]
+        incomplete.extend(inc for _, inc in results if inc)
     else:
-        mrs = _open_mrs(projects)
+        mrs, incomplete = _open_mrs(projects)
 
     def one(item):
         project, mr = item
         path = gitlab.mr_path(project, mr["iid"], projects)
-        reviewers, _ = gitlab.get(f"{path}/reviewers")
-        if reviewer and not any(r["user"]["username"] == reviewer and r["state"] in PENDING_STATES for r in reviewers):
-            return None
-        facts = _facts(project, path, mr, reviewers)
+        try:
+            reviewers, _ = gitlab.get(f"{path}/reviewers")
+            if reviewer and not any(r["user"]["username"] == reviewer and r["state"] in PENDING_STATES for r in reviewers):
+                return None, None
+            facts = _facts(project, path, mr, reviewers)
+        except gitlab.IncompletePaginationError as exc:
+            return None, _incomplete(exc, project=project, iid=mr["iid"])
         facts.pop("_files")
         notes = facts.pop("_notes")
         if reviewer and ball_with_author(notes, mr["author"]["username"], reviewer):
-            return None  # "my reviews": they commented and the author hasn't answered yet
-        return facts
+            return None, None  # "my reviews": they commented and the author hasn't answered yet
+        return facts, None
 
     # Drafts are never waiting for review (same rule as the DMs in mr_events and the digest in waiting).
-    items = [f for f in POOL.map(one, [m for m in mrs if not m[1].get("draft")]) if f]
+    results = list(POOL.map(one, [m for m in mrs if not m[1].get("draft")]))
+    items = [facts for facts, _ in results if facts]
+    incomplete.extend(inc for _, inc in results if inc)
     items.sort(key=lambda f: f["working_hours_waiting"], reverse=True)
-    return items
+    return items, incomplete
 
 
 @tool
@@ -236,20 +371,23 @@ def pending_reviews(mine: bool = False, reviewer: str = "", caller: str = "", ca
             raise ValueError("`mine` needs a person; scheduled jobs have none")
         reviewer = caller
     reviewer = people.GITLAB_USERNAME.get(reviewer, reviewer)
-    items = _pending(projects, reviewer)
+    items, incomplete = _pending(projects, reviewer)
     return {
         "computed_at": _now().isoformat(),
         "count": len(items),
         "estimated_review_minutes_total": sum(f["estimated_review_minutes"] for f in items),
         "merge_requests": items,
+        "incomplete": incomplete,
     }
 
 
 @tool
 def sla_breaches(caller: str = "", caller_proof: str = "") -> dict:
     """Open MRs past their lane's first-review SLA (working hours) with no review action. (`caller*`: leave empty.)"""
-    breached = [f for f in _pending(authorize(caller, caller_proof)) if f["sla_breached"]]
-    return {"computed_at": _now().isoformat(), "count": len(breached), "merge_requests": breached}
+    items, incomplete = _pending(authorize(caller, caller_proof))
+    breached = [f for f in items if f["sla_breached"]]
+    return {"computed_at": _now().isoformat(), "count": len(breached), "merge_requests": breached,
+            "incomplete": incomplete}
 
 
 @tool
@@ -305,6 +443,10 @@ def _mr_details(project, iid, projects):
     facts.pop("_notes")
     paths = [p for f in files for p in (f["path"], f["old_path"]) if p]
     pipeline = mr.get("head_pipeline") or mr.get("pipeline") or {}
+    diff_completeness = _diff_completeness(
+        [f["diff_status"] for f in files],
+        [f["path"] for f in files if f["diff_status"] in DIFF_UNAVAILABLE],
+    )
     return {
         **facts,
         "state": mr["state"],
@@ -316,6 +458,8 @@ def _mr_details(project, iid, projects):
         "pipeline_status": pipeline.get("status"),
         "lane_check": {**policy.suggest_lane(mr["labels"], paths, facts["changed_lines"]),
                        "required_approvals": policy.LANES[policy.lane_of(mr["labels"]) or policy.DEFAULT_LANE]["approvals"]},
+        "diff_complete": diff_completeness["complete"],
+        "diff_completeness": diff_completeness,
         "files": files,
     }
 
@@ -345,17 +489,26 @@ def _brief(details):
     """What a DM about one MR shows: plain-code facts, no LLM."""
     keys = ("ref", "title", "url", "lane", "sla_working_hours", "first_review_due_at", "working_hours_waiting",
             "sla_breached", "changed_lines", "estimated_review_minutes", "pipeline_status", "draft")
+    items = _diff_items(gitlab.mr_path(*details["ref"].rsplit("!", 1), people.PROJECTS))
+    full_diff = _render_diff(items)
+    summary_diff = full_diff[:SUMMARY_DIFF_CHARS]
+    summary_completeness = _diff_info(items, truncated=len(full_diff) > SUMMARY_DIFF_CHARS,
+                                      limit=SUMMARY_DIFF_CHARS)
     return {
         **{k: details[k] for k in keys},
         "files": len(details["files"]),
         "added": sum(f["added"] for f in details["files"]),
         "removed": sum(f["removed"] for f in details["files"]),
+        "diff_complete": details["diff_complete"],
+        "diff_completeness": details["diff_completeness"],
+        "summary_diff_completeness": summary_completeness,
         "lane_check": {k: details["lane_check"][k] for k in ("suggested", "mismatch", "reasons")},
         # For the notifier's short AI summary (untrusted text; the notifier treats it as data).
         "summary_input": {
             "description": strip_template(details["description"])[:SUMMARY_DESCRIPTION_CHARS],
             "files": [f"{f['path']} (+{f['added']} -{f['removed']})" for f in details["files"][:40]],
-            "diff": _diff_text(gitlab.mr_path(*details["ref"].rsplit("!", 1), people.PROJECTS))[:SUMMARY_DIFF_CHARS],
+            "diff": summary_diff,
+            "diff_completeness": summary_completeness,
         },
     }
 
@@ -382,19 +535,23 @@ def mr_readiness(project: str, iid: int, caller: str = "", caller_proof: str = "
 
 @tool
 def mr_diff(project: str, iid: int, path: str = "", caller: str = "", caller_proof: str = "") -> dict:
-    """Unified diff of an MR, optionally only the file `path`; truncated if huge. (`caller*`: leave empty.)"""
-    text = _diff_text(gitlab.mr_path(project, iid, authorize(caller, caller_proof)), path)
-    return {"truncated": len(text) > MAX_DIFF_CHARS, "diff": text[:MAX_DIFF_CHARS]}
+    """Unified diff of an MR, optionally only the file `path`; truncated if huge. (`caller*`: leave empty.)
 
-
-def _diff_text(mr_path, path=""):
-    chunks = []
-    for d in gitlab.get_all(f"{mr_path}/diffs"):
-        if path and path not in (d["new_path"], d["old_path"]):
-            continue
-        body = "(diff omitted by GitLab: too large)" if d.get("too_large") else d.get("diff", "")
-        chunks.append(f"--- {d['old_path']}\n+++ {d['new_path']}\n{body}")
-    return "\n".join(chunks)
+    Check `diff_completeness`: collapsed, too-large or missing files are placeholders, not their content.
+    """
+    items = _diff_items(gitlab.mr_path(project, iid, authorize(caller, caller_proof)), path)
+    full_text = _render_diff(items)
+    truncated = len(full_text) > MAX_DIFF_CHARS
+    completeness = _diff_info(items, path=path, truncated=truncated, limit=MAX_DIFF_CHARS)
+    return {
+        "truncated": truncated,
+        "diff": full_text[:MAX_DIFF_CHARS],
+        "diff_complete": completeness["complete"],
+        "diff_completeness": completeness,
+        "files": [{"path": i["new_path"],
+                   "old_path": i["old_path"] if i["old_path"] != i["new_path"] else None,
+                   "status": i["status"]} for i in items],
+    }
 
 
 @tool
@@ -421,7 +578,6 @@ _USERNAME = re.compile(r"@([\w.-]*\w)")
 # approve that note_event can't read is logged, so a GitLab wording change shows up instead of going quiet.
 _NOTE_IGNORED = ("removed review request", "unassigned", "unapproved", "requested changes")
 _NOTE_RELATED = re.compile(r"review|assign|approv", re.I)
-MAX_EVENTS_LOOKBACK = timedelta(hours=1)
 # For testing: these people (access names) also hear about their own actions (e.g. adding yourself as reviewer).
 # Chart: notifications.notifySelf. Everyone else never gets a DM about something they did themselves.
 NOTIFY_SELF_USERS = {u.strip() for u in os.environ.get("NOTIFY_SELF_USERS", "").split(",") if u.strip()}
@@ -464,52 +620,111 @@ def _one_look_per_person(found):
     return others + list(best.values())
 
 
-def mr_events(since):
-    """Review requests, assignments, ready, approvals, comments, replies and resolved threads after `since`.
+def mr_events(since, until=None):
+    """Review requests, assignments, ready, approvals, comments, replies and resolved threads after `since`
+    and up to `until` (at most MAX_EVENTS_WINDOW per call, so a stale cursor catches up in bounded steps).
 
-    Only people listed in access are told, and only about projects they have access to.
+    Only people listed in access are told, and only about projects they have access to. A project or MR
+    whose GitLab listing cannot be paginated within MAX_PAGES is skipped, logged and reported in
+    `incomplete`; the rest of the window is still returned.
     Not an MCP tool: the model never sees it; Hermes' notifier sidecar polls it.
     """
-    since = max(since, _now() - MAX_EVENTS_LOOKBACK)
-    # One instance-wide call for MRs touched since `since` (adding a note touches its MR), however many projects.
-    mrs = [(gitlab.project_of(mr), mr) for mr in gitlab.get_all(
-        "merge_requests", scope="all", state="opened", updated_after=since.isoformat())]
+    now = _now()
+    end = min(until or now, now, since + MAX_EVENTS_WINDOW)
+    incomplete = []
+
+    # One listing per allowed project (adding a note touches its MR): projects outside the allow-list are
+    # never queried, and one oversized project listing cannot fail the others.
+    def listing(project):
+        try:
+            return [(project, mr) for mr in _project_mrs(
+                project, people.PROJECTS, updated_after=since.isoformat())], None
+        except gitlab.IncompletePaginationError as exc:
+            return [], _incomplete(exc, project=project)
+
+    listed = list(POOL.map(listing, people.PROJECTS))
+    mrs = [item for items, _ in listed for item in items]
+    incomplete.extend(inc for _, inc in listed if inc)
 
     def one(item):
         project, mr = item
         path = gitlab.mr_path(project, mr["iid"], people.PROJECTS)
+        local_incomplete = []
         # Newest *updated* first: a new note, or an older one whose thread was just resolved.
-        notes, _ = gitlab.get(f"{path}/notes", sort="desc", order_by="updated_at", per_page=100)
+        try:
+            notes = gitlab.get_recent(
+                f"{path}/notes",
+                stop=lambda n: policy.parse_time(n.get("updated_at") or n["created_at"]) <= since,
+                sort="desc", order_by="updated_at")
+        except gitlab.IncompletePaginationError as exc:
+            return [], [_incomplete(exc, project=project, iid=mr["iid"])]
         author = mr["author"]["username"]
-        found, details, brief, threads, resolved = [], None, None, None, set()
+        found, threads, resolved = [], None, set()
+        details, brief, details_error, brief_error = None, None, None, None
+
+        def load_details():
+            """MR details, or None when an oversized MR could not be paginated (reported in incomplete)."""
+            nonlocal details, details_error
+            if details is None and details_error is None:
+                try:
+                    details = _mr_details(project, mr["iid"], people.PROJECTS)
+                except gitlab.IncompletePaginationError as exc:
+                    details_error = _incomplete(exc, project=project, iid=mr["iid"])
+                    local_incomplete.append(details_error)
+            return details
+
+        def load_brief():
+            """DM brief, or None when it is unavailable; the event itself is still emitted."""
+            nonlocal brief, brief_error
+            if brief is None and brief_error is None:
+                loaded = load_details()
+                if loaded is None:
+                    brief_error = details_error
+                    return None
+                try:
+                    brief = _brief(loaded)
+                except gitlab.IncompletePaginationError as exc:
+                    brief_error = _incomplete(exc, project=project, iid=mr["iid"])
+                    local_incomplete.append(brief_error)
+            return brief
 
         def tell(kind, who, actor, id_, at):
             """Queue one DM to GitLab user `who`, if they're in access for this project and didn't do it themselves."""
-            nonlocal details, brief
             to = people.person_of(who)
             if to is None or (who.lower() == actor.lower() and to not in NOTIFY_SELF_USERS) \
                     or project not in people.ACCESS[to]:
                 return
             if kind in _LOOK_KINDS and brief is None:  # once per MR, only when someone gets a DM
-                details = details or _mr_details(project, mr["iid"], people.PROJECTS)
-                brief = _brief(details)
-            found.append({"id": f"{id_}:{to}", "kind": kind, "to": to, "brief": brief if kind in _LOOK_KINDS else None,
-                          "by": people.mention(people.person_of(actor)) or actor,  # people outside access: GitLab name
-                          "actor": actor, "at": at, "ref": f"{project}!{mr['iid']}",
-                          "title": mr["title"], "url": mr["web_url"]})
+                load_brief()
+            event = {"id": f"{id_}:{to}", "kind": kind, "to": to, "brief": brief if kind in _LOOK_KINDS else None,
+                     "by": people.mention(people.person_of(actor)) or actor,  # people outside access: GitLab name
+                     "actor": actor, "at": at, "ref": f"{project}!{mr['iid']}",
+                     "title": mr["title"], "url": mr["web_url"]}
+            if kind in _LOOK_KINDS and brief_error is not None:
+                event["brief_incomplete"] = brief_error
+            found.append(event)
 
         def thread_of(note_id):
-            """The notes of the thread a note belongs to, oldest first (one /discussions read per MR, only if needed)."""
+            """The notes of the thread a note belongs to, oldest first (one /discussions read per MR, only if needed).
+
+            Returns None when the discussion listing is incomplete: reply/resolved events are skipped then.
+            """
             nonlocal threads
             if threads is None:
-                threads = {n["id"]: d["notes"] for d in gitlab.get_all(f"{path}/discussions") for n in d["notes"]}
-            return threads.get(note_id, [])
+                try:
+                    threads = {n["id"]: d["notes"] for d in gitlab.get_all(f"{path}/discussions") for n in d["notes"]}
+                except gitlab.IncompletePaginationError as exc:
+                    local_incomplete.append(_incomplete(exc, project=project, iid=mr["iid"]))
+                    threads = False
+                    return None
+            return None if threads is False else threads.get(note_id, [])
 
         for note in notes:
             if policy.parse_time(note.get("updated_at") or note["created_at"]) <= since:
                 break
             actor = note["author"]["username"]
-            is_new = policy.parse_time(note["created_at"]) > since
+            created_at = policy.parse_time(note["created_at"])
+            is_new = since < created_at <= end
             if note["system"]:
                 if not is_new:
                     continue
@@ -519,8 +734,10 @@ def mr_events(since):
                 if kind in ("review_requested", "assigned") and mr.get("draft"):
                     continue  # drafts aren't ready for review: reviewers hear about it when it's marked ready
                 if kind == "ready":
-                    details = details or _mr_details(project, mr["iid"], people.PROJECTS)
-                    targets = [r["username"] for r in details["reviewers"] if r["state"] in PENDING_STATES]
+                    loaded = load_details()
+                    if loaded is None:
+                        continue  # pending reviewers/assignees unknown: reported in incomplete
+                    targets = [r["username"] for r in loaded["reviewers"] if r["state"] in PENDING_STATES]
                     targets += [a["username"] for a in mr.get("assignees") or []]
                     targets = [t for t in dict.fromkeys(targets)
                                if t != author or people.person_of(t) in NOTIFY_SELF_USERS]
@@ -531,58 +748,86 @@ def mr_events(since):
             if is_new and not policy.is_bot(actor):
                 tell("commented", author, actor, note["id"], note["created_at"])
                 if note.get("type") in ("DiscussionNote", "DiffNote"):  # a thread: tell who already spoke in it
-                    earlier = [n["author"]["username"] for n in thread_of(note["id"])
-                               if not n["system"] and n["id"] != note["id"]
-                               and policy.parse_time(n["created_at"]) < policy.parse_time(note["created_at"])]
-                    for who in dict.fromkeys(earlier):
-                        if who != author and not policy.is_bot(who):  # the author already got "commented"
-                            tell("replied", who, actor, note["id"], note["created_at"])
+                    thread = thread_of(note["id"])
+                    if thread is not None:
+                        earlier = [n["author"]["username"] for n in thread
+                                   if not n["system"] and n["id"] != note["id"]
+                                   and policy.parse_time(n["created_at"]) < created_at]
+                        for who in dict.fromkeys(earlier):
+                            if who != author and not policy.is_bot(who):  # the author already got "commented"
+                                tell("replied", who, actor, note["id"], note["created_at"])
             resolver = (note.get("resolved_by") or {}).get("username")
-            if note.get("resolved_at") and resolver and not policy.is_bot(resolver) \
-                    and policy.parse_time(note["resolved_at"]) > since:
-                thread = thread_of(note["id"]) or [note]
-                if thread[0]["id"] not in resolved:  # one DM per thread, to whoever started it
-                    resolved.add(thread[0]["id"])
-                    tell("resolved", thread[0]["author"]["username"], resolver,
-                         f"resolved-{thread[0]['id']}", note["resolved_at"])
-        return _one_look_per_person(found)
+            resolved_at = policy.parse_time(note["resolved_at"]) if note.get("resolved_at") else None
+            if resolved_at and resolver and not policy.is_bot(resolver) and since < resolved_at <= end:
+                thread = thread_of(note["id"])
+                if thread is not None:
+                    thread = thread or [note]
+                    if thread[0]["id"] not in resolved:  # one DM per thread, to whoever started it
+                        resolved.add(thread[0]["id"])
+                        tell("resolved", thread[0]["author"]["username"], resolver,
+                             f"resolved-{thread[0]['id']}", note["resolved_at"])
+        return _one_look_per_person(found), local_incomplete
 
-    events = [e for found in POOL.map(one, [m for m in mrs if m[0] in people.PROJECTS]) for e in found]
+    results = list(POOL.map(one, mrs))
+    events = [e for found, _ in results for e in found]
+    for _, inc in results:
+        incomplete.extend(inc)
     events.sort(key=lambda e: e["at"])
-    return events
+    return {"until": end, "events": events, "incomplete": incomplete}
 
 
 def waiting():
     """Per person in access: open MRs waiting on them (pending review requests, plus MRs assigned to them
-    that they didn't open), oldest wait first. Feeds the morning DM digest and the SLA nudges."""
+    that they didn't open), oldest wait first. Feeds the morning DM digest and the SLA nudges.
+
+    Returns (by_person, incomplete): a project or MR whose GitLab listing exceeds MAX_PAGES is skipped
+    and reported instead of failing the whole digest.
+    """
     persons = list(people.GITLAB_USERNAME)
-    queries = [(p, role) for p in persons for role in ("review", "assigned")]
+    # One listing per person, role and project the person may read; no instance-wide listing.
+    queries = [(p, role, project) for p in persons for role in ("review", "assigned")
+               for project in dict.fromkeys(people.ACCESS[p])]
 
     def listing(query):
-        person, role = query
+        person, role, project = query
         name = people.GITLAB_USERNAME[person]
         filters = {"reviewer_username": name} if role == "review" else {"assignee_username": name}
-        mrs = gitlab.get_all("merge_requests", scope="all", state="opened", **filters)
+        try:
+            mrs = _project_mrs(project, people.ACCESS[person], **filters)
+        except gitlab.IncompletePaginationError as exc:
+            return [], _incomplete(exc, project=project)
         # Drafts are never waiting for review (same rule as mr_events and _pending).
-        return [(person, role, gitlab.project_of(mr), mr) for mr in mrs
-                if not mr.get("draft") and gitlab.project_of(mr) in people.ACCESS[person]
-                and (role == "review" or mr["author"]["username"].lower() != name.lower())]
+        return [(person, role, project, mr) for mr in mrs
+                if not mr.get("draft")
+                and (role == "review" or mr["author"]["username"].lower() != name.lower())], None
 
-    hits = [hit for found in POOL.map(listing, queries) for hit in found]
+    results = list(POOL.map(listing, queries))
+    hits = [hit for found, _ in results for hit in found]
+    incomplete = [inc for _, inc in results if inc]
     unique = {(project, mr["iid"]): mr for _, _, project, mr in hits}
 
     def details(key):
         project, iid = key
         path = gitlab.mr_path(project, iid, people.PROJECTS)
-        reviewers, _ = gitlab.get(f"{path}/reviewers")
-        facts = _facts(project, path, unique[key], reviewers)
+        try:
+            reviewers, _ = gitlab.get(f"{path}/reviewers")
+            facts = _facts(project, path, unique[key], reviewers)
+        except gitlab.IncompletePaginationError as exc:
+            return key, None, None, None, _incomplete(exc, project=project, iid=iid)
         facts.pop("_files")
         notes = facts.pop("_notes")
-        return key, facts, {r["user"]["username"].lower(): r["state"] for r in reviewers}, notes
+        return key, facts, {r["user"]["username"].lower(): r["state"] for r in reviewers}, notes, None
 
-    known = {key: rest for key, *rest in POOL.map(details, list(unique))}
+    known = {}
+    for key, facts, states, notes, inc in POOL.map(details, list(unique)):
+        if inc:
+            incomplete.append(inc)
+        else:
+            known[key] = (facts, states, notes)
     out = {p: {} for p in persons}
     for person, role, project, mr in hits:
+        if (project, mr["iid"]) not in known:
+            continue  # incomplete MR: skipped and reported
         facts, states, notes = known[(project, mr["iid"])]
         name = people.GITLAB_USERNAME[person].lower()
         if role == "review" and states.get(name) not in PENDING_STATES:
@@ -594,17 +839,18 @@ def waiting():
             "sla_breached", "estimated_review_minutes")}, "roles": []})
         item["roles"].append(role)
     return {p: sorted(items.values(), key=lambda i: i["working_hours_waiting"], reverse=True)
-            for p, items in out.items()}
+            for p, items in out.items()}, incomplete
 
 
 @server.custom_route("/waiting", methods=["GET"])
 async def waiting_route(request):
     """Behind the same bearer token as /mcp (require_token). Not an MCP tool."""
     started = _now()
-    by_person = await run_in_threadpool(waiting)
+    by_person, incomplete = await run_in_threadpool(waiting)
     audit.info(json.dumps({"ts": started.isoformat(), "route": "/waiting",
-                           "people": len(by_person), "items": sum(len(v) for v in by_person.values())}))
-    return JSONResponse({"computed_at": started.isoformat(), "people": by_person})
+                           "people": len(by_person), "items": sum(len(v) for v in by_person.values()),
+                           "incomplete": len(incomplete)}))
+    return JSONResponse({"computed_at": started.isoformat(), "people": by_person, "incomplete": incomplete})
 
 
 @server.custom_route("/events", methods=["GET"])
@@ -617,10 +863,27 @@ async def events_route(request):
             raise ValueError("since needs a timezone")
     except (KeyError, ValueError):
         return JSONResponse({"error": "since=<ISO 8601 time with timezone> required"}, status_code=400)
-    events = await run_in_threadpool(mr_events, since)
+    until = None
+    if request.query_params.get("until"):
+        try:
+            until = datetime.fromisoformat(request.query_params["until"])
+            if until.tzinfo is None:
+                raise ValueError("until needs a timezone")
+        except ValueError:
+            return JSONResponse({"error": "until=<ISO 8601 time with timezone>"}, status_code=400)
+    try:
+        result = await run_in_threadpool(mr_events, since, until)
+    except (gitlab.IncompletePaginationError, urllib.error.URLError, TimeoutError) as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        audit.info(json.dumps({"ts": started.isoformat(), "route": "/events", "since": since.isoformat(),
+                               "error": error}))
+        # Never return a partial event list: the notifier leaves its cursor untouched and retries later.
+        return JSONResponse({"error": f"events unavailable: {exc}", "retryable": True}, status_code=503)
     audit.info(json.dumps({"ts": started.isoformat(), "route": "/events", "since": since.isoformat(),
-                           "events": len(events)}))
-    return JSONResponse({"until": started.isoformat(), "events": events})
+                           "until": result["until"].isoformat(), "events": len(result["events"]),
+                           "incomplete": len(result["incomplete"])}))
+    return JSONResponse({"until": result["until"].isoformat(), "events": result["events"],
+                         "incomplete": result["incomplete"]})
 
 
 @server.custom_route("/healthz", methods=["GET"])

@@ -3,6 +3,7 @@
 import asyncio
 import os
 import urllib.error
+from contextlib import contextmanager
 from datetime import datetime
 
 os.environ["DOCENT_ACCESS"] = (
@@ -18,6 +19,112 @@ os.environ["DOCENT_WORKDAYS"] = "sat,sun,mon,tue,wed"
 from docent_mcp import gitlab, people, policy  # noqa: E402
 
 T = policy.TIMEZONE
+
+
+def _test_database_url(name):
+    url = os.environ.get("TEST_DATABASE_URL")
+    if not url:
+        if os.environ.get("CI"):
+            raise AssertionError(f"{name}: TEST_DATABASE_URL is required in CI")
+        print(f"skip {name}: set TEST_DATABASE_URL to run Postgres tests", flush=True)
+    return url
+
+
+@contextmanager
+def _test_database(name):
+    """A clean notifier schema for one Postgres test, dropped again even when an assertion fails."""
+    url = _test_database_url(name)
+    if not url:
+        yield None
+        return
+    import psycopg
+
+    from docent_mcp import notify
+    with psycopg.connect(url, autocommit=False) as db:
+        try:
+            db.execute("DROP TABLE IF EXISTS docent_notifications, docent_notifier_cursor, docent_notifier_runs")
+            db.execute(notify.SCHEMA)
+            db.commit()
+            yield db
+        finally:
+            db.rollback()
+            db.execute("DROP TABLE IF EXISTS docent_notifications, docent_notifier_cursor, docent_notifier_runs")
+            db.commit()
+
+
+class _FakeCursor:
+    def __init__(self, row=None, rows=None):
+        self._row, self._rows = row, rows or []
+
+    def fetchone(self):
+        return self._row
+
+    def fetchall(self):
+        return self._rows
+
+
+class _FakeDB:
+    """In-memory stand-in for the notifier's SQL, used to test transaction boundaries without Postgres."""
+    def __init__(self):
+        self.cursor_since = None
+        self.outbox = {}  # id -> dict
+        self.runs = set()
+        self.pending = []
+        self.updated = []
+        self.deleted = False
+        self.in_transaction = False
+
+    @contextmanager
+    def transaction(self):
+        snapshot = (self.cursor_since, {k: dict(v) for k, v in self.outbox.items()}, set(self.runs))
+        self.in_transaction = True
+        try:
+            yield
+        except Exception:
+            self.cursor_since, self.outbox, self.runs = snapshot
+            raise
+        finally:
+            self.in_transaction = False
+
+    def commit(self):
+        self.in_transaction = False
+
+    def rollback(self):
+        self.in_transaction = False
+
+    def execute(self, sql, params=()):
+        self.in_transaction = True
+        if sql.startswith("SELECT since FROM docent_notifier_cursor"):
+            return _FakeCursor(row=(self.cursor_since,) if self.cursor_since is not None else None)
+        if sql.startswith("SELECT id FROM docent_notifications WHERE id = ANY"):
+            return _FakeCursor(rows=[(id_,) for id_ in params[0] if id_ in self.outbox])
+        if sql.startswith("SELECT 1 FROM docent_notifications WHERE id = %s"):
+            return _FakeCursor(row=(1,) if params[0] in self.outbox else None)
+        if sql.startswith("SELECT 1 FROM docent_notifications WHERE recipient = %s"):
+            return _FakeCursor()
+        if sql.startswith("SELECT slot FROM docent_notifier_runs"):
+            return _FakeCursor(rows=[(slot,) for slot in self.runs])
+        if sql.startswith("SELECT id, recipient, message FROM docent_notifications"):
+            return _FakeCursor(rows=list(self.pending))
+        if sql.startswith("INSERT INTO docent_notifier_cursor"):
+            if "DO UPDATE" in sql or self.cursor_since is None:
+                self.cursor_since = params[0]
+            return _FakeCursor()
+        if sql.startswith("INSERT INTO docent_notifications"):
+            id_, kind, recipient, ref, message, actor = params
+            self.outbox.setdefault(id_, {"kind": kind, "recipient": recipient, "ref": ref,
+                                         "message": message, "actor": actor})
+            return _FakeCursor()
+        if sql.startswith("INSERT INTO docent_notifier_runs"):
+            self.runs.add(params[0])
+            return _FakeCursor()
+        if sql.startswith("UPDATE docent_notifications"):
+            self.updated.append((sql, params))
+            return _FakeCursor()
+        if sql.startswith("DELETE FROM docent_notifications"):
+            self.deleted = True
+            return _FakeCursor()
+        raise AssertionError(f"unexpected SQL in fake DB: {sql}")
 
 
 def test_working_hours():
@@ -140,6 +247,8 @@ def test_caller_access():
     assert _raises(authorize, "alice", "")             # model-supplied caller, no proof
     assert _raises(authorize, "mallory", sign("mallory"))  # signed but not granted anything
     assert _raises(authorize, "", sign(""))
+    assert _raises(authorize, "alice", None)  # non-string proof must not crash with TypeError
+    assert _raises(authorize, "alice", "é" * 64)  # non-ASCII proof must compare safely
 
 
 def test_token_guard():
@@ -212,7 +321,10 @@ def test_draft_events():
     real = gitlab.get_all, gitlab.get
 
     def get_all(path, **q):
-        return list(mrs.values()) if path == "merge_requests" else []
+        if path.startswith("projects/") and path.endswith("/merge_requests"):
+            project = path.split("/")[1].replace("%2F", "/")
+            return [m for m in mrs.values() if m["references"]["full"].startswith(project + "!")]
+        return []
 
     def get(path, **q):
         iid = int(path.split("/")[3])
@@ -224,9 +336,11 @@ def test_draft_events():
 
     gitlab.get_all, gitlab.get = get_all, get
     try:
-        events = server.mr_events(now - timedelta(minutes=10))
+        result = server.mr_events(now - timedelta(minutes=10))
     finally:
         gitlab.get_all, gitlab.get = real
+    events = result["events"]
+    assert result["incomplete"] == []
     # Draft: nothing. Ready: one DM to bob (reviewer + assignee, merged), none to alice (the author).
     assert [(e["ref"], e["kind"], e["to"]) for e in events] == [("demo/other!2", "ready", "bob.mm")], events
     from docent_mcp.notify import message
@@ -278,13 +392,14 @@ def test_mr_events():
         {"id": 5, "system": True, "created_at": old, "author": {"username": "alice"}, "body": "requested review from @bob"},
     ]
     real = gitlab.get_all, gitlab.get
-    # One instance-wide list; an MR in a project nobody was granted is ignored without fetching its notes.
+    # One listing per allowed project; a project nobody was granted is never queried or fetched.
     diffs = [{"new_path": "app/db/migrations/001.py", "old_path": "app/db/migrations/001.py", "diff": "+a\n+b\n-c"}]
 
     def get_all(path, **q):
         calls.append(path)
-        if path == "merge_requests":
-            return [mr("demo/other"), mr("demo/review-test"), mr("x/secret")]
+        if path.startswith("projects/") and path.endswith("/merge_requests"):
+            project = path.split("/")[1].replace("%2F", "/")
+            return [mr(project)] if project in ("demo/other", "demo/review-test") else []
         return diffs if path.endswith("/diffs") else []  # first-review notes: none yet
 
     def get(path, **q):
@@ -295,9 +410,11 @@ def test_mr_events():
 
     gitlab.get_all, gitlab.get = get_all, get
     try:
-        events = server.mr_events(now - timedelta(minutes=10))
+        result = server.mr_events(now - timedelta(minutes=10))
     finally:
         gitlab.get_all, gitlab.get = real
+    events = result["events"]
+    assert result["incomplete"] == []
     got = sorted((e["ref"], e["kind"], e["to"], e["by"]) for e in events)
     # GitLab "bob" is Mattermost "bob.mm" and only sees demo/other; mallory has no access;
     # bob's human comment tells the author; self-actions and old notes are skipped
@@ -326,7 +443,7 @@ def test_mr_events():
         gitlab.get_all, gitlab.get = get_all, get
         server.NOTIFY_SELF_USERS = users
         try:
-            return sorted((e["ref"], e["kind"]) for e in server.mr_events(now - timedelta(minutes=10))
+            return sorted((e["ref"], e["kind"]) for e in server.mr_events(now - timedelta(minutes=10))["events"]
                           if e["to"] == "alice" and e["by"] == "@alice")
         finally:
             server.NOTIFY_SELF_USERS = set()
@@ -417,7 +534,9 @@ def test_comment_events():
 
     def get_all(path, **q):
         calls.append(path)
-        return [mr] if path == "merge_requests" else discussions if path.endswith("/discussions") else []
+        if path.startswith("projects/") and path.endswith("/merge_requests"):
+            return [mr] if path.startswith("projects/demo%2Fother/") else []
+        return discussions if path.endswith("/discussions") else []
 
     def get(path, **q):
         assert q["order_by"] == "updated_at"
@@ -425,7 +544,7 @@ def test_comment_events():
 
     gitlab.get_all, gitlab.get = get_all, get
     try:
-        events = server.mr_events(now - timedelta(minutes=10))
+        events = server.mr_events(now - timedelta(minutes=10))["events"]
     finally:
         gitlab.get_all, gitlab.get = real
     got = sorted((e["kind"], e["to"], e["by"]) for e in events)
@@ -440,36 +559,31 @@ def test_comment_events():
 
 
 def test_throttle():
-    """Needs Postgres: TEST_DATABASE_URL=postgresql://... (skipped without it, e.g. in CI)."""
-    url = os.environ.get("TEST_DATABASE_URL")
-    if not url:
-        return
+    """Postgres-backed throttle behaviour (needs TEST_DATABASE_URL; CI supplies it)."""
     from datetime import timezone
-
-    import psycopg
 
     from docent_mcp import notify
 
-    def event(id_, kind="commented", actor="bob"):
-        return {"id": f"{id_}:alice", "kind": kind, "to": "alice", "by": f"@{actor}", "actor": actor, "brief": None,
-                "at": "", "ref": "demo/other!4", "title": "T", "url": "u"}
+    with _test_database("test_throttle") as db:
+        if db is None:
+            return
 
-    def poll(*events):
-        until = datetime.now(timezone.utc).isoformat()
-        notify.call = lambda *a, **k: {"events": list(events), "until": until}
-        notify.collect(db, "http://events", "t", {"alice"})
-        return [r[0] for r in db.execute("SELECT id FROM docent_notifications WHERE message <> 'throttled' ORDER BY id")]
+        def event(id_, kind="commented", actor="bob"):
+            return {"id": f"{id_}:alice", "kind": kind, "to": "alice", "by": f"@{actor}", "actor": actor, "brief": None,
+                    "at": "", "ref": "demo/other!4", "title": "T", "url": "u"}
 
-    real = notify.call
-    with psycopg.connect(url, autocommit=False) as db:
-        db.execute("DROP TABLE IF EXISTS docent_notifications, docent_notifier_cursor, docent_notifier_runs")
-        db.execute(notify.SCHEMA)
-        db.commit()
+        def poll(*events):
+            until = datetime.now(timezone.utc).isoformat()
+            notify.call = lambda *a, **k: {"events": list(events), "until": until}
+            notify.collect(db, "http://events", "t", {"alice"})
+            return [r[0] for r in db.execute("SELECT id FROM docent_notifications WHERE message <> 'throttled' ORDER BY id")]
+
+        real = notify.call
         try:
             # A review session: three comments and a reply by bob within minutes -> one DM.
             assert poll(event(1), event(2), event(3, "replied")) == ["1:alice"]
             assert poll(event(2), event(4)) == ["1:alice"]  # next poll overlaps: still quiet
-            assert poll(event(5, actor="bob")) == ["1:alice", "5:alice"]  # someone else: own window
+            assert poll(event(5, actor="carol")) == ["1:alice", "5:alice"]  # someone else: own window
             assert poll(event(6, "resolved")) == ["1:alice", "5:alice", "6:alice"]  # resolves: own window
             # 16 minutes after the DM: the next comment is told again.
             db.execute("UPDATE docent_notifications SET created_at = now() - interval '16 minutes'")
@@ -477,8 +591,6 @@ def test_throttle():
             assert poll(event(7)) == ["1:alice", "5:alice", "6:alice", "7:alice"]
         finally:
             notify.call = real
-            db.execute("DROP TABLE docent_notifications, docent_notifier_cursor, docent_notifier_runs")
-            db.commit()
 
 
 def test_ball_with_author():
@@ -510,17 +622,24 @@ def test_waiting():
         return {"iid": iid, "title": "t", "web_url": "u", "author": {"username": author}, "labels": [],
                 "created_at": created, "references": {"full": f"{project}!{iid}"}}
 
+    calls = []
+
     def get_all(path, **q):
-        if path.endswith("/6/notes"):  # bob commented, alice hasn't answered: not waiting for bob
-            return [note("bob", created, "nit: rename this")]
-        if path.endswith("/7/notes"):  # bob commented, alice answered: waiting for bob again
-            return [note("bob", created, "nit"), note("alice", later, "done")]
-        if path != "merge_requests":
+        calls.append(path)
+        if path.endswith("/notes"):  # bob commented, alice hasn't answered: not waiting for bob
+            if path.endswith("/6/notes"):
+                return [note("bob", created, "nit: rename this")]
+            if path.endswith("/7/notes"):  # bob commented, alice answered: waiting for bob again
+                return [note("bob", created, "nit"), note("alice", later, "done")]
             return []
-        if q.get("reviewer_username") == "bob":
-            return [mr("demo/other", 1), mr("demo/other", 2), mr("x/secret", 3), mr("demo/other", 6), mr("demo/other", 7)]
-        if q.get("assignee_username") == "bob":
-            return [mr("demo/other", 4), mr("demo/other", 5, author="bob")]  # own MR: not "waiting for you"
+        if path.startswith("projects/") and path.endswith("/merge_requests"):
+            project = path.split("/")[1].replace("%2F", "/")
+            if project != "demo/other":
+                return []
+            if q.get("reviewer_username") == "bob":
+                return [mr("demo/other", 1), mr("demo/other", 2), mr("demo/other", 6), mr("demo/other", 7)]
+            if q.get("assignee_username") == "bob":
+                return [mr("demo/other", 4), mr("demo/other", 5, author="bob")]  # own MR: not "waiting for you"
         return []
 
     def get(path, **q):  # bob already reviewed !2
@@ -529,11 +648,15 @@ def test_waiting():
     real = gitlab.get_all, gitlab.get
     gitlab.get_all, gitlab.get = get_all, get
     try:
-        people = server.waiting()
+        waiting, incomplete = server.waiting()
     finally:
         gitlab.get_all, gitlab.get = real
-    assert sorted(i["ref"] for i in people["bob.mm"]) == ["demo/other!1", "demo/other!4", "demo/other!7"]
-    assert people["alice"] == []
+    assert incomplete == []
+    assert sorted(i["ref"] for i in waiting["bob.mm"]) == ["demo/other!1", "demo/other!4", "demo/other!7"]
+    assert waiting["alice"] == []
+    # Only the caller's / people's allowed projects are listed, never an instance-wide list.
+    assert not any("secret" in path for path in calls)
+    assert all(path == "merge_requests" or path.startswith("projects/demo%2F") for path in calls)
 
 
 def test_pending():
@@ -547,14 +670,22 @@ def test_pending():
         return {"iid": iid, "title": "t", "web_url": "u", "author": {"username": "alice"}, "labels": [],
                 "created_at": created, "draft": draft, "references": {"full": f"{project}!{iid}"}}
 
+    calls = []
+
     def get_all(path, **q):
-        if path == "merge_requests":  # "my reviews": one instance-wide call
-            assert q["reviewer_username"] == "bob"
-            return [mr("demo/other", 1), mr("x/secret", 2), mr("demo/other", 8)]
+        calls.append(path)
+        if path.startswith("projects/") and path.endswith("/merge_requests"):
+            project = path.split("/")[1].replace("%2F", "/")
+            if q.get("reviewer_username"):  # "my reviews": one listing per allowed project
+                assert q["reviewer_username"] == "bob"
+                return [mr("demo/other", 1), mr("demo/other", 8)] if project == "demo/other" else []
+            if q.get("assignee_username"):
+                return []
+            if project == "demo/other":  # digest: one call per project
+                return [mr("demo/other", 1), mr("demo/other", 5, draft=True)]
+            return [mr(project, 1)] if project == "demo/review-test" else []
         if path.endswith("/8/notes"):  # bob commented on !8 and alice hasn't answered: not in bob's list
             return [note("bob", created, "why?")]
-        if path.endswith("/merge_requests"):  # digest: one call per project
-            return [mr("demo/other", 1), mr("demo/other", 5, draft=True)]
         return []  # diffs, notes
 
     def get(path, **q):
@@ -563,12 +694,17 @@ def test_pending():
     real = gitlab.get_all, gitlab.get
     gitlab.get_all, gitlab.get = get_all, get
     try:
-        mine = server._pending(["demo/other"], people.GITLAB_USERNAME["bob.mm"])
+        mine, incomplete = server._pending(["demo/other"], people.GITLAB_USERNAME["bob.mm"])
+        assert incomplete == []
         assert [f["ref"] for f in mine] == ["demo/other!1"]
         assert mine[0]["reviewers"] == [{"username": "bob", "person": "bob.mm", "mention": "@bob.mm",
                                          "state": "unreviewed"}]
         assert mine[0]["author"] == {"username": "alice", "person": "alice", "mention": "@alice"}
-        assert [f["ref"] for f in server._pending(["demo/other", "demo/review-test"])] == ["demo/other!1", "demo/review-test!1"]  # drafts skipped
+        all_items, incomplete = server._pending(["demo/other", "demo/review-test"])
+        assert incomplete == []
+        assert [f["ref"] for f in all_items] == ["demo/other!1", "demo/review-test!1"]  # drafts skipped
+        assert not any("secret" in path for path in calls)
+        assert not any(path == "merge_requests" for path in calls)  # never an instance-wide list
     finally:
         gitlab.get_all, gitlab.get = real
 
@@ -1180,6 +1316,973 @@ def test_readiness_pagination_completeness():
         gitlab.get, gitlab.get_all = real
     assert report["discussions"]["state"] == "unavailable"
     assert report["discussions"]["reason"] == "invalid_response"
+
+
+def test_pagination():
+    import urllib.error
+
+    path = "merge_requests"
+    pages = {}
+    calls = []
+
+    def get(p, **q):
+        calls.append((p, q))
+        value = pages[(p, q.get("page"))]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def set_pages(p, *data):
+        for page, items in enumerate(data, 1):
+            pages[(p, page)] = (items, {"X-Next-Page": str(page + 1) if page < len(data) else ""})
+
+    real = gitlab.get
+    gitlab.get = get
+    try:
+        # one page, multiple pages, and an empty page in the middle
+        set_pages("one", [1, 2])
+        assert gitlab.get_all("one") == [1, 2]
+        set_pages("many", [1], [], [2, 3])
+        assert gitlab.get_all("many") == [1, 2, 3]
+        assert [q["page"] for p, q in calls if p == "many"] == [1, 2, 3]
+        assert all(q["per_page"] == 100 for _, q in calls)
+
+        # exactly MAX_PAGES pages that end normally are complete
+        set_pages("full", *([[i] for i in range(gitlab.MAX_PAGES)]))
+        assert gitlab.get_all("full") == list(range(gitlab.MAX_PAGES))
+        assert len([1 for p, _ in calls if p == "full"]) == gitlab.MAX_PAGES
+
+        # one more page exists: refuse to return the partial prefix and don't fetch page 11
+        set_pages("too-many", *([[i] for i in range(gitlab.MAX_PAGES + 1)]))
+        before = len(calls)
+        try:
+            gitlab.get_all("too-many")
+            raise AssertionError("expected IncompletePaginationError")
+        except gitlab.IncompletePaginationError as exc:
+            assert (exc.path, exc.fetched, exc.next_page) == ("too-many", gitlab.MAX_PAGES, gitlab.MAX_PAGES + 1)
+        assert len(calls) - before == gitlab.MAX_PAGES
+
+        # a failed page never yields a partial result
+        pages[("fail", 1)] = ([1], {"X-Next-Page": "2"})
+        pages[("fail", 2)] = urllib.error.URLError("page failed")
+        try:
+            gitlab.get_all("fail")
+            raise AssertionError("expected URLError")
+        except urllib.error.URLError:
+            pass
+
+        # get_recent stops after the page containing the boundary; it never fetches later pages
+        set_pages("recent", [3, 2], [1, 0], [-1])
+        assert gitlab.get_recent("recent", stop=lambda n: n <= 1) == [3, 2, 1, 0]
+        assert [q["page"] for p, q in calls if p == "recent"] == [1, 2]
+        set_pages("recent-too-many", *([[3 - i] for i in range(gitlab.MAX_PAGES + 1)]))
+        try:
+            gitlab.get_recent("recent-too-many", stop=lambda n: False)
+            raise AssertionError("expected IncompletePaginationError")
+        except gitlab.IncompletePaginationError as exc:
+            assert exc.fetched == gitlab.MAX_PAGES and exc.reason == "truncated_pagination"
+
+        # invalid headers never loop or look complete
+        for bad in ("not-a-number", "-1", "1", "0x2"):
+            pages[("bad-header", 1)] = ([1], {"X-Next-Page": bad})
+            try:
+                gitlab.get_all("bad-header")
+                raise AssertionError(f"expected IncompletePaginationError for {bad!r}")
+            except gitlab.IncompletePaginationError as exc:
+                assert exc.reason == "invalid_pagination" and exc.fetched == 1, bad
+
+        # "0" is GitLab's way of saying there is no next page
+        pages[("zero-next", 1)] = ([1], {"X-Next-Page": "0"})
+        assert gitlab.get_all("zero-next") == [1]
+
+        # a non-list page is rejected instead of being treated as items
+        pages[("bad-page", 1)] = ({"not": "a list"}, {"X-Next-Page": ""})
+        try:
+            gitlab.get_all("bad-page")
+            raise AssertionError("expected ValueError")
+        except ValueError as exc:
+            assert "invalid page" in str(exc)
+    finally:
+        gitlab.get = real
+
+
+def test_note_pagination_and_event_windows():
+    import urllib.error
+    from datetime import timedelta, timezone
+
+    from docent_mcp import server
+
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(hours=3)  # older than the removed 1-hour clamp: served in bounded windows
+    mr = {"iid": 3, "title": "T", "web_url": "https://git/demo/other/3", "state": "opened", "draft": False,
+          "author": {"username": "alice"}, "references": {"full": "demo/other!3"}, "labels": [],
+          "created_at": (now - timedelta(hours=4)).isoformat()}
+    harmless = note("alice", (now - timedelta(minutes=1)).isoformat(), "added 1 commit", system=True)
+    approved = note("bob", (now - timedelta(hours=2, minutes=30)).isoformat(),
+                    "approved this merge request", system=True)
+    pages = {
+        1: ([harmless], {"X-Next-Page": "2"}),
+        2: ([approved], {"X-Next-Page": ""}),
+    }
+    notes_calls = []
+    merge_queries = []
+    real_get, real_get_all = gitlab.get, gitlab.get_all
+
+    def get_all(path, **q):
+        if path.startswith("projects/") and path.endswith("/merge_requests"):
+            merge_queries.append((path, q))
+            return [mr] if path.startswith("projects/demo%2Fother/") else []
+        if path.endswith("/diffs") or path.endswith("/notes"):
+            return []
+        raise AssertionError(f"unexpected get_all {path}")
+
+    def get(path, **q):
+        if path.endswith("/notes"):
+            notes_calls.append(q["page"])
+            value = pages[q["page"]]
+            if isinstance(value, Exception):
+                raise value
+            return value
+        raise AssertionError(f"unexpected get {path}")
+
+    gitlab.get, gitlab.get_all = get, get_all
+    try:
+        result = server.mr_events(since)
+        # `since` is honoured, not clamped, and one request covers at most MAX_EVENTS_WINDOW.
+        assert merge_queries[0][1]["updated_after"] == since.isoformat()
+        assert result["until"] == since + server.MAX_EVENTS_WINDOW
+        assert notes_calls == [1, 2]
+        assert [(e["kind"], e["to"], e["by"]) for e in result["events"]] == [("approved", "alice", "@bob.mm")]
+        assert result["incomplete"] == []
+
+        # Explicit `until` bounds the window; the next call continues from the returned boundary.
+        short = server.mr_events(since, until=since + timedelta(minutes=20))
+        assert short["until"] == since + timedelta(minutes=20) and short["events"] == []
+        second = server.mr_events(short["until"], until=since + timedelta(minutes=40))
+        assert second["until"] == since + timedelta(minutes=40)
+        assert [(e["kind"], e["to"], e["by"]) for e in second["events"]] == [("approved", "alice", "@bob.mm")]
+    finally:
+        gitlab.get, gitlab.get_all = real_get, real_get_all
+
+    # A failed note page must fail the whole collection instead of returning partial events.
+    pages = {1: ([harmless], {"X-Next-Page": "2"}), 2: urllib.error.URLError("notes failed")}
+    notes_calls = []
+    gitlab.get, gitlab.get_all = get, get_all
+    try:
+        try:
+            server.mr_events(since)
+            raise AssertionError("expected URLError")
+        except urllib.error.URLError:
+            pass
+    finally:
+        gitlab.get, gitlab.get_all = real_get, real_get_all
+
+    # A project whose MR listing exceeds MAX_PAGES is skipped and reported; it no longer raises 503.
+    def too_many_mrs(path, **q):
+        page = int(q["page"])
+        data = [{"references": {"full": f"demo/other!{i}"}} for i in range(100)]
+        return data, {"X-Next-Page": str(page + 1)}
+
+    gitlab.get = too_many_mrs
+    try:
+        result = server.mr_events(since)
+        assert result["events"] == []
+        assert sorted(i["project"] for i in result["incomplete"]) == ["demo/other", "demo/review-test"]
+        assert all(i["endpoint"] == "merge_requests" and i["reason"] == "truncated_pagination"
+                   and i["fetched"] == 1000 and i["ref"] is None for i in result["incomplete"])
+    finally:
+        gitlab.get, gitlab.get_all = real_get, real_get_all
+
+
+def test_events_route_retryable_error():
+    import json
+    from datetime import timedelta, timezone
+
+    from docent_mcp import server
+
+    since = datetime.now(timezone.utc).isoformat()
+
+    class Request:
+        query_params = {"since": since}
+
+    real = server.mr_events
+    try:
+        def incomplete(_since, _until=None):
+            raise gitlab.IncompletePaginationError("merge_requests", 1000, 11)
+
+        server.mr_events = incomplete
+        response = asyncio.run(server.events_route(Request()))
+        body = json.loads(response.body)
+        assert response.status_code == 503 and body["retryable"] is True
+        assert "until" not in body and "incomplete GitLab listing" in body["error"]
+
+        until = datetime.now(timezone.utc) + timedelta(seconds=1)
+        server.mr_events = lambda _since, _until=None: {
+            "until": until, "events": [{"id": "1:alice"}], "incomplete": []}
+        response = asyncio.run(server.events_route(Request()))
+        body = json.loads(response.body)
+        assert response.status_code == 200 and body["events"] == [{"id": "1:alice"}]
+        assert body["until"] == until.isoformat() and body["incomplete"] == []
+
+        class BadUntil:
+            query_params = {"since": since, "until": "not-a-time"}
+
+        response = asyncio.run(server.events_route(BadUntil()))
+        assert response.status_code == 400
+    finally:
+        server.mr_events = real
+
+
+def test_diff_completeness():
+    from datetime import timezone
+
+    from docent_mcp import notify, server
+
+    assert server._diff_state({"diff": "+x"}) == "available"
+    assert server._diff_state({"diff": ""}) == "empty"
+    assert server._diff_state({"diff": "+x", "collapsed": True}) == "collapsed"
+    assert server._diff_state({"diff": "+x", "too_large": True}) == "too_large"
+    assert server._diff_state({}) == "missing"
+    mixed = [
+        {"old_path": "old_a.py", "new_path": "a.py", "diff": "+add\n-rem"},
+        {"old_path": "empty.txt", "new_path": "empty.txt", "diff": ""},
+        {"old_path": "big.js", "new_path": "big.js", "collapsed": True, "diff": "SECRET"},
+        {"old_path": "huge.bin", "new_path": "huge.bin", "too_large": True, "diff": "SECRET"},
+        {"old_path": "gone.py", "new_path": "gone.py"},
+    ]
+    current = [list(mixed)]
+    real_get, real_get_all = gitlab.get, gitlab.get_all
+    proof = server.sign("alice")
+
+    def get_all(path, **q):
+        if path.endswith("/diffs"):
+            return current[0]
+        if path.endswith("/notes"):
+            return []
+        raise AssertionError(f"unexpected get_all {path}")
+
+    def get(path, **q):
+        if path.endswith("/reviewers"):
+            return [], {}
+        if path.endswith("/approvals"):
+            return {"approved_by": [], "approvals_left": 1}, {}
+        return {"iid": 1, "title": "T", "web_url": "https://git/demo/other/1", "state": "opened", "draft": False,
+                "author": {"username": "alice"}, "references": {"full": "demo/other!1"}, "labels": [],
+                "created_at": datetime.now(timezone.utc).isoformat(), "source_branch": "b", "target_branch": "main",
+                "description": "d"}, {}
+
+    gitlab.get, gitlab.get_all = get, get_all
+    try:
+        result = server.mr_diff(project="demo/other", iid=1, caller="alice", caller_proof=proof)
+        assert result["truncated"] is False and result["diff_complete"] is False
+        comp = result["diff_completeness"]
+        assert comp["state"] == "partial" and comp["requested_path"] is None
+        assert comp["unavailable_files"] == ["big.js", "huge.bin", "gone.py"]
+        assert comp["files_by_status"] == {"available": 1, "empty": 1, "collapsed": 1, "too_large": 1, "missing": 1}
+        assert result["files"] == [
+            {"path": "a.py", "old_path": "old_a.py", "status": "available"},
+            {"path": "empty.txt", "old_path": None, "status": "empty"},
+            {"path": "big.js", "old_path": None, "status": "collapsed"},
+            {"path": "huge.bin", "old_path": None, "status": "too_large"},
+            {"path": "gone.py", "old_path": None, "status": "missing"},
+        ]
+        assert "+add" in result["diff"] and "SECRET" not in result["diff"]
+        assert server.DIFF_PLACEHOLDERS["collapsed"] in result["diff"]
+        assert server.DIFF_PLACEHOLDERS["too_large"] in result["diff"]
+        assert server.DIFF_PLACEHOLDERS["missing"] in result["diff"]
+
+        # path filter: unavailable only, complete when available, and not_found when absent
+        filtered = server.mr_diff(project="demo/other", iid=1, path="big.js", caller="alice", caller_proof=proof)
+        assert filtered["diff_completeness"]["state"] == "unavailable"
+        assert filtered["diff_completeness"]["requested_path"] == "big.js"
+        assert filtered["files"] == [{"path": "big.js", "old_path": None, "status": "collapsed"}]
+        assert "SECRET" not in filtered["diff"] and server.DIFF_PLACEHOLDERS["collapsed"] in filtered["diff"]
+        filtered = server.mr_diff(project="demo/other", iid=1, path="a.py", caller="alice", caller_proof=proof)
+        assert filtered["diff_complete"] is True and filtered["diff_completeness"]["state"] == "complete"
+        filtered = server.mr_diff(project="demo/other", iid=1, path="nope.py", caller="alice", caller_proof=proof)
+        assert filtered["diff_complete"] is False and filtered["diff_completeness"]["state"] == "not_found"
+        assert filtered["files"] == [] and filtered["diff"] == ""
+
+        # complete and empty listings are complete; partial availability is not
+        current[0] = mixed[:2]
+        complete = server.mr_diff(project="demo/other", iid=1, caller="alice", caller_proof=proof)
+        assert complete["diff_complete"] is True and complete["diff_completeness"]["state"] == "complete"
+        assert complete["diff_completeness"]["unavailable_files"] == []
+        current[0] = []
+        empty = server.mr_diff(project="demo/other", iid=1, caller="alice", caller_proof=proof)
+        assert empty["diff_completeness"]["state"] == "empty" and empty["diff_complete"] is False
+
+        # truncation is explicit; content is bounded but flagged incomplete
+        current[0] = [{"old_path": "long.py", "new_path": "long.py",
+                       "diff": "+" + "x" * (server.MAX_DIFF_CHARS + 10)}]
+        truncated = server.mr_diff(project="demo/other", iid=1, caller="alice", caller_proof=proof)
+        assert truncated["truncated"] is True and truncated["diff_complete"] is False
+        assert truncated["diff_completeness"]["state"] == "truncated"
+        assert truncated["diff_completeness"]["limit"] == server.MAX_DIFF_CHARS
+        assert len(truncated["diff"]) == server.MAX_DIFF_CHARS
+
+        # mr_overview keeps its existing file fields and adds completeness metadata
+        current[0] = list(mixed)
+        overview = server.mr_overview(project="demo/other", iid=1, caller="alice", caller_proof=proof)
+        assert overview["diff_complete"] is False and overview["diff_completeness"]["state"] == "partial"
+        assert [f["diff_status"] for f in overview["files"]] == [
+            "available", "empty", "collapsed", "too_large", "missing"]
+        assert [f["diff_omitted"] for f in overview["files"]] == [False, False, True, True, True]
+        assert overview["files"][0]["added"] == 1 and overview["files"][0]["removed"] == 1
+        assert all({"path", "old_path", "added", "removed"} <= set(f) for f in overview["files"])
+
+        # DM brief and summary input carry completeness; the DM warns, never claims completion
+        brief = server._brief(overview)
+        assert brief["diff_complete"] is False
+        assert brief["summary_diff_completeness"]["state"] == "partial"
+        text = notify.brief(brief)
+        assert "Diff is partial" in text and "weren't reviewed here" in text
+        assert brief["summary_input"]["diff_completeness"]["state"] == "partial"
+        current[0] = mixed[:2]
+        complete_overview = server.mr_overview(project="demo/other", iid=1, caller="alice", caller_proof=proof)
+        complete_brief = server._brief(complete_overview)
+        assert complete_brief["diff_complete"] is True
+        assert "Diff is" not in notify.brief(complete_brief)
+
+        # an empty MR has nothing missing: no diff warning at all
+        current[0] = []
+        empty_overview = server.mr_overview(project="demo/other", iid=1, caller="alice", caller_proof=proof)
+        empty_brief = server._brief(empty_overview)
+        assert empty_brief["diff_completeness"]["state"] == "empty"
+        assert empty_brief["summary_diff_completeness"]["state"] == "empty"
+        assert "Diff is" not in notify.brief(empty_brief)
+
+        # Docent's own cut for the summary is explained as such, not blamed on GitLab
+        current[0] = [{"old_path": "long.py", "new_path": "long.py",
+                       "diff": "+" + "x" * (server.SUMMARY_DIFF_CHARS + 10)}]
+        cut_overview = server.mr_overview(project="demo/other", iid=1, caller="alice", caller_proof=proof)
+        cut_brief = server._brief(cut_overview)
+        assert cut_brief["diff_completeness"]["state"] == "complete"
+        assert cut_brief["summary_diff_completeness"]["state"] == "truncated"
+        assert cut_brief["summary_diff_completeness"]["limit"] == server.SUMMARY_DIFF_CHARS
+        cut_text = notify.brief(cut_brief)
+        assert "truncated at 12,000 characters by Docent" in cut_text
+        assert "GitLab" not in cut_text and "wasn't reviewed here" in cut_text
+
+        # GitLab-side omissions (collapsed / too large / missing) stay attributed to GitLab
+        current[0] = [{"old_path": "big.js", "new_path": "big.js", "too_large": True, "diff": "SECRET"}]
+        unavailable_overview = server.mr_overview(project="demo/other", iid=1, caller="alice", caller_proof=proof)
+        unavailable_text = notify.brief(server._brief(unavailable_overview))
+        assert "Diff is unavailable" in unavailable_text and "GitLab didn't provide" in unavailable_text
+
+        # the summary prompt is told about incomplete input
+        seen = {}
+        real_call, real_env = notify.call, {k: os.environ.get(k) for k in
+                                            ("LLM_BASE_URL", "LLM_API_KEY", "LLM_MODEL", "LLM_REASONING_EFFORT")}
+        notify.call = lambda method, url, token, body=None, timeout=30: seen.update(body=body) or {
+            "choices": [{"message": {"content": "Adds cache."}}]}
+        os.environ.update(LLM_BASE_URL="https://llm", LLM_API_KEY="k", LLM_MODEL="m")
+        try:
+            summary = notify.summarize(brief)
+        finally:
+            notify.call = real_call
+            for key, value in real_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        assert summary == "Adds cache."
+        assert "Diff completeness: partial (3 files unavailable)" in seen["body"]["messages"][1]["content"]
+        assert "do not say or imply" in seen["body"]["messages"][0]["content"]
+
+        # a failed diff page is not silently treated as an empty diff
+        def failing_get_all(path, **q):
+            raise gitlab.IncompletePaginationError(path, 1000, 11)
+
+        gitlab.get_all = failing_get_all
+        try:
+            server.mr_diff(project="demo/other", iid=1, caller="alice", caller_proof=proof)
+            raise AssertionError("expected error")
+        except Exception as exc:
+            assert "incomplete GitLab listing" in str(exc)
+    finally:
+        gitlab.get, gitlab.get_all = real_get, real_get_all
+
+
+def test_diff_warning_states():
+    from docent_mcp import notify
+
+    base = {"files": 1, "added": 1, "removed": 0, "estimated_review_minutes": 2, "pipeline_status": None,
+            "lane": None, "sla_working_hours": 8, "sla_breached": False, "first_review_due_at": None,
+            "lane_check": {"suggested": "lane::standard", "mismatch": False, "reasons": []}}
+
+    def text(diff_state, summary_state, limit=None):
+        unavailable = ["big.js"] if diff_state in ("partial", "unavailable") else []
+        return notify.brief({
+            **base,
+            "diff_completeness": {"state": diff_state, "complete": diff_state == "complete",
+                                  "unavailable_files": unavailable},
+            "summary_diff_completeness": {"state": summary_state, "complete": summary_state == "complete",
+                                          "limit": limit, "unavailable_files": []},
+        })
+
+    assert "Diff" not in text("complete", "complete")
+    assert "Diff" not in text("empty", "empty")  # nothing missing: no warning
+    partial = text("partial", "partial")
+    assert "Diff is partial" in partial and "weren't provided by GitLab" in partial
+    unavailable = text("unavailable", "unavailable")
+    assert "Diff is unavailable" in unavailable and "GitLab didn't provide" in unavailable
+    truncated = text("complete", "truncated", limit=12_000)
+    assert "Diff is truncated at 12,000 characters by Docent" in truncated
+    assert "GitLab" not in truncated and "wasn't reviewed here" in truncated
+    assert "Diff is truncated by Docent" in text("complete", "truncated")
+
+
+def test_notifier_collect_safety():
+    from datetime import timedelta, timezone
+
+    from docent_mcp import notify
+
+    now = datetime.now(timezone.utc)
+    until1 = (now + timedelta(seconds=1)).isoformat()
+    until2 = (now + timedelta(seconds=2)).isoformat()
+    until3 = (now + timedelta(seconds=3)).isoformat()
+    brief = {"ref": "demo/other!1", "title": "T", "url": "u", "lane": "lane::standard",
+             "sla_working_hours": 8, "first_review_due_at": until1, "working_hours_waiting": 0.1,
+             "sla_breached": False, "changed_lines": 1, "estimated_review_minutes": 2,
+             "pipeline_status": None, "draft": False, "files": 1, "added": 1, "removed": 0,
+             "diff_complete": True,
+             "diff_completeness": {"state": "complete", "complete": True, "unavailable_files": []},
+             "summary_diff_completeness": {"state": "complete", "complete": True, "unavailable_files": []},
+             "lane_check": {"suggested": "lane::standard", "mismatch": False, "reasons": []},
+             "summary_input": {"description": "", "files": ["a.py (+1 -0)"], "diff": "+a",
+                               "diff_completeness": {"state": "complete", "complete": True,
+                                                     "unavailable_files": []}}}
+
+    def event(id_, kind="ready", to="alice", ref="demo/other!1", with_brief=False):
+        return {"id": f"{id_}:{to}", "kind": kind, "to": to, "by": "@bob.mm", "actor": "bob",
+                "at": "", "ref": ref, "title": "T", "url": "u",
+                "brief": brief if with_brief else None}
+
+    db = _FakeDB()
+    real_call, real_summarize = notify.call, notify.summarize
+    summarized = []
+
+    try:
+        # first run: cursor is committed before the network call; failure leaves it at the initial time
+        def fail_call(*args, **kwargs):
+            assert not db.in_transaction, "network call ran inside a transaction"
+            raise RuntimeError("events unavailable")
+
+        notify.call = fail_call
+        try:
+            notify.collect(db, "http://events", "t", {"alice"})
+            raise AssertionError("expected failure")
+        except RuntimeError:
+            pass
+        assert db.cursor_since is not None and not db.in_transaction
+        assert db.outbox == {}
+
+        # success: LLM summary runs outside any transaction; outbox and cursor move together
+        def summarize(b):
+            assert not db.in_transaction, "summary ran inside a transaction"
+            summarized.append(b["ref"])
+            return "Adds a cache."
+
+        def upstream(payload):
+            def call(method, url, token, body=None, timeout=30):
+                assert not db.in_transaction, "network call ran inside a transaction"
+                return payload
+            return call
+
+        notify.call = upstream({"events": [event(1, with_brief=True)], "until": until1})
+        notify.summarize = summarize
+        notify.collect(db, "http://events", "t", {"alice"})
+        assert summarized == ["demo/other!1"]
+        assert "1:alice" in db.outbox and "Adds a cache." in db.outbox["1:alice"]["message"]
+        assert db.cursor_since == datetime.fromisoformat(until1) and not db.in_transaction
+
+        # failed poll leaves cursor and outbox untouched
+        notify.call = fail_call
+        try:
+            notify.collect(db, "http://events", "t", {"alice"})
+            raise AssertionError("expected failure")
+        except RuntimeError:
+            pass
+        assert db.cursor_since == datetime.fromisoformat(until1) and list(db.outbox) == ["1:alice"]
+
+        # retrying with an overlapping event dedupes it (and doesn't summarize again) while queueing the new one
+        notify.call = upstream({"events": [event(1, with_brief=True),
+                                           event(2, kind="approved", ref="demo/other!2")], "until": until2})
+        notify.collect(db, "http://events", "t", {"alice"})
+        assert summarized == ["demo/other!1"]
+        assert sorted(db.outbox) == ["1:alice", "2:alice"]
+        assert db.cursor_since == datetime.fromisoformat(until2)
+
+        # a crash mid-write rolls back queued rows and the cursor; a retry delivers both without loss
+        broken = event(3, kind="approved", ref="demo/other!3")
+        malformed = {"id": "4:alice", "to": "alice", "ref": "demo/other!4"}  # missing kind triggers KeyError
+        notify.call = upstream({"events": [broken, malformed], "until": until3})
+        try:
+            notify.collect(db, "http://events", "t", {"alice"})
+            raise AssertionError("expected KeyError")
+        except KeyError:
+            pass
+        assert db.cursor_since == datetime.fromisoformat(until2)
+        assert sorted(db.outbox) == ["1:alice", "2:alice"]
+        notify.call = upstream({"events": [broken, event(4, kind="approved", ref="demo/other!4")],
+                                "until": until3})
+        notify.collect(db, "http://events", "t", {"alice"})
+        assert sorted(db.outbox) == ["1:alice", "2:alice", "3:alice", "4:alice"]
+        assert db.cursor_since == datetime.fromisoformat(until3)
+
+        # remind: /waiting is fetched outside a transaction
+        db2 = _FakeDB()
+
+        def waiting_call(method, url, token, body=None, timeout=30):
+            assert not db2.in_transaction, "waiting call ran inside a transaction"
+            return {"people": {}}
+
+        notify.call = waiting_call
+        notify.remind(db2, "http://waiting", "t", {"alice"},
+                      now=datetime(2026, 10, 10, 6, 0, tzinfo=timezone.utc))
+        assert "digest:2026-10-10:9" in db2.runs and not db2.in_transaction
+
+        # deliver: chat.dm runs outside a transaction; bookkeeping commits per row
+        db2.pending = [("9:alice", "alice", "hello")]
+        sent = []
+
+        class Chat:
+            def dm(self, recipient, text):
+                assert not db2.in_transaction, "chat.dm ran inside a transaction"
+                sent.append((recipient, text))
+
+        notify.deliver(db2, Chat(), {"alice"})
+        assert sent == [("alice", "hello")] and db2.deleted and not db2.in_transaction
+    finally:
+        notify.call, notify.summarize = real_call, real_summarize
+
+
+def test_notifier_postgres():
+    """Real Postgres: cursor persistence, retry without loss, and atomic outbox+cursor rollback."""
+    from datetime import datetime, timedelta, timezone
+
+    from docent_mcp import notify
+
+    with _test_database("test_notifier_postgres") as db:
+        if db is None:
+            return
+        now = datetime.now(timezone.utc)
+
+        def event(id_, kind="approved", ref="demo/other!1"):
+            return {"id": f"{id_}:alice", "kind": kind, "to": "alice", "by": "@bob.mm", "actor": "bob",
+                    "at": "", "ref": ref, "title": "T", "url": "u", "brief": None}
+
+        def cursor():
+            return db.execute("SELECT since FROM docent_notifier_cursor").fetchone()[0]
+
+        def count():
+            return db.execute("SELECT count(*) FROM docent_notifications").fetchone()[0]
+
+        real_call, real_summarize = notify.call, notify.summarize
+
+        def fail_call(*args, **kwargs):
+            raise RuntimeError("events unavailable")
+
+        try:
+            # first run persists a cursor before calling out; the failed poll keeps it and queues nothing
+            notify.call = fail_call
+            try:
+                notify.collect(db, "http://events", "t", {"alice"})
+                raise AssertionError("expected failure")
+            except RuntimeError:
+                pass
+            initial = cursor()
+            assert initial is not None and count() == 0
+
+            # a successful poll queues and advances
+            until1 = now + timedelta(seconds=1)
+            notify.call = lambda *a, **k: {"events": [event(1)], "until": until1.isoformat()}
+            notify.collect(db, "http://events", "t", {"alice"})
+            assert cursor() == until1 and count() == 1
+
+            # failed poll leaves cursor and outbox untouched
+            notify.call = fail_call
+            try:
+                notify.collect(db, "http://events", "t", {"alice"})
+                raise AssertionError("expected failure")
+            except RuntimeError:
+                pass
+            assert cursor() == until1 and count() == 1
+
+            # retry with an overlap dedupes the old event and queues the new one
+            until2 = now + timedelta(seconds=2)
+            notify.call = lambda *a, **k: {"events": [event(1), event(2, ref="demo/other!2")],
+                                           "until": until2.isoformat()}
+            notify.collect(db, "http://events", "t", {"alice"})
+            assert cursor() == until2 and count() == 2
+
+            # a crash mid-write rolls back both the queued row and the cursor
+            until3 = now + timedelta(seconds=3)
+            notify.call = lambda *a, **k: {"events": [event(3, ref="demo/other!3"),
+                                                      {"id": "4:alice", "to": "alice", "ref": "demo/other!4"}],
+                                           "until": until3.isoformat()}
+            try:
+                notify.collect(db, "http://events", "t", {"alice"})
+                raise AssertionError("expected KeyError")
+            except KeyError:
+                pass
+            assert cursor() == until2 and count() == 2
+
+            # retrying later processes approved events without loss or duplicates
+            notify.call = lambda *a, **k: {"events": [event(3, ref="demo/other!3"),
+                                                      event(4, ref="demo/other!4")],
+                                           "until": until3.isoformat()}
+            notify.collect(db, "http://events", "t", {"alice"})
+            assert cursor() == until3 and count() == 4
+        finally:
+            notify.call, notify.summarize = real_call, real_summarize
+
+
+def test_oversized_mr_isolation():
+    """One MR over MAX_PAGES is skipped/degraded, logged, reported, and never blocks other MRs."""
+    from datetime import timedelta, timezone
+
+    from docent_mcp import server
+
+    now = datetime.now(timezone.utc)
+    recent, older = (now - timedelta(minutes=1)).isoformat(), (now - timedelta(minutes=2)).isoformat()
+    long_ago = (now - timedelta(days=3)).isoformat()
+
+    def mr(iid, project="demo/other", author="alice"):
+        return {"iid": iid, "title": f"MR {iid}", "web_url": f"https://git/{project}/{iid}", "state": "opened",
+                "draft": False, "author": {"username": author}, "references": {"full": f"{project}!{iid}"},
+                "labels": [], "created_at": long_ago, "description": "", "source_branch": "f", "target_branch": "main",
+                "assignees": []}
+
+    mrs = {
+        "demo/other!1": mr(1), "demo/other!2": mr(2), "demo/other!4": mr(4),
+        "demo/review-test!3": mr(3, "demo/review-test"),
+    }
+    review_request = {"id": 101, "system": True, "created_at": recent, "updated_at": recent,
+                      "author": {"username": "alice"}, "body": "requested review from @bob"}
+    comment = note("bob", older, "SECRET looks good", type="DiscussionNote")
+    mr2_notes = [review_request, comment]  # newest first for get_recent
+
+    def get_all(path, **q):
+        if path.startswith("projects/") and path.endswith("/merge_requests"):
+            project = path.split("/")[1].replace("%2F", "/")
+            items = [m for ref, m in mrs.items() if ref.startswith(project + "!")]
+            if q.get("reviewer_username"):
+                return [m for m in items if (m["iid"] in (1, 2, 4) if project == "demo/other" else m["iid"] == 3)]
+            if q.get("assignee_username"):
+                return []
+            return items
+        if path.endswith("/1/notes") and q.get("sort") == "asc":
+            raise gitlab.IncompletePaginationError(path, 1000, 11)  # MR with 1,001 notes, read by _facts
+        if path.endswith("/4/notes"):
+            raise gitlab.IncompletePaginationError(path, 1000, 11)  # oversized notes even for recent scan
+        if path.endswith("/2/discussions"):
+            raise gitlab.IncompletePaginationError(path, 1000, 11)
+        if path.endswith("/diffs"):
+            return [{"old_path": "a.py", "new_path": "a.py", "diff": "+x"}] if "/2/" in path else []
+        return []  # facts notes (asc) for normal MRs
+
+    def get(path, **q):
+        if path.endswith("/reviewers"):
+            who = "bob" if "/3/" not in path else "alice"
+            return [{"user": {"username": who}, "state": "unreviewed"}], {}
+        if path.endswith("/notes"):  # get_recent: newest updated first
+            if "/1/" in path:
+                return [review_request], {}
+            if "/2/" in path:
+                return mr2_notes, {}
+            if "/4/" in path:
+                raise gitlab.IncompletePaginationError(path, 1000, 11)
+            return [], {}
+        iid = int(path.split("/")[3])
+        project = path.split("/")[1].replace("%2F", "/")
+        return mrs[f"{project}!{iid}"], {}
+
+    real = gitlab.get_all, gitlab.get
+    gitlab.get_all, gitlab.get = get_all, get
+    try:
+        # /events: MR 1 degrades to an event without brief, MR 4 is skipped, MR 2 still gets its events.
+        result = server.mr_events(now - timedelta(minutes=10))
+        got = sorted((e["ref"], e["kind"], e["to"]) for e in result["events"])
+        assert got == [
+            ("demo/other!1", "review_requested", "bob.mm"),
+            ("demo/other!2", "commented", "alice"),
+            ("demo/other!2", "review_requested", "bob.mm"),
+        ], got
+        by_ref = {e["ref"]: e for e in result["events"] if e["kind"] == "review_requested"}
+        assert by_ref["demo/other!2"]["brief"] is not None and "brief_incomplete" not in by_ref["demo/other!2"]
+        assert by_ref["demo/other!1"]["brief"] is None
+        assert by_ref["demo/other!1"]["brief_incomplete"]["endpoint"] == "notes"
+        assert by_ref["demo/other!1"]["brief_incomplete"]["reason"] == "truncated_pagination"
+        # no thread reply for MR 2 because its discussions listing is incomplete; the comment still notifies
+        assert not any(e["kind"] == "replied" for e in result["events"])
+        incomplete = {(i["ref"], i["endpoint"]) for i in result["incomplete"]}
+        assert {("demo/other!1", "notes"), ("demo/other!4", "notes"),
+                ("demo/other!2", "discussions")} <= incomplete
+
+        proof = server.sign("alice")
+        pending = server.pending_reviews(caller="alice", caller_proof=proof)
+        assert {f["ref"] for f in pending["merge_requests"]} == {"demo/other!2", "demo/review-test!3"}
+        assert {i["ref"] for i in pending["incomplete"]} == {"demo/other!1", "demo/other!4"}
+
+        breaches = server.sla_breaches(caller="alice", caller_proof=proof)
+        assert {f["ref"] for f in breaches["merge_requests"]} == {"demo/other!2", "demo/review-test!3"}
+        assert {i["ref"] for i in breaches["incomplete"]} == {"demo/other!1", "demo/other!4"}
+
+        waiting, waiting_incomplete = server.waiting()
+        assert [i["ref"] for i in waiting["bob.mm"]] == ["demo/other!2"]
+        assert [i["ref"] for i in waiting["alice"]] == ["demo/review-test!3"]
+        assert {i["ref"] for i in waiting_incomplete} == {"demo/other!1", "demo/other!4"}
+    finally:
+        gitlab.get_all, gitlab.get = real
+
+
+def test_project_listing_isolation():
+    """Oversized listing in one project does not fail other projects or touch unauthorized ones."""
+    from datetime import timedelta, timezone
+
+    from docent_mcp import server
+
+    now = datetime.now(timezone.utc)
+    recent = (now - timedelta(minutes=1)).isoformat()
+    long_ago = (now - timedelta(days=3)).isoformat()
+    mr = {"iid": 3, "title": "MR 3", "web_url": "https://git/demo/review-test/3", "state": "opened",
+          "draft": False, "author": {"username": "dave"}, "references": {"full": "demo/review-test!3"},
+          "labels": [], "created_at": long_ago, "description": "", "source_branch": "f", "target_branch": "main",
+          "assignees": []}
+    review_request = {"id": 301, "system": True, "created_at": recent, "updated_at": recent,
+                      "author": {"username": "dave"}, "body": "requested review from @alice"}
+    calls = []
+
+    def get_all(path, **q):
+        calls.append(path)
+        assert "secret" not in path  # unauthorized projects are never queried
+        if path.startswith("projects/") and path.endswith("/merge_requests"):
+            if path.startswith("projects/demo%2Fother/"):
+                raise gitlab.IncompletePaginationError(path, 1000, 11)  # >1,000 changed MRs in this project
+            return [mr] if path.startswith("projects/demo%2Freview-test/") else []
+        if path.endswith("/diffs"):
+            return [{"old_path": "a.py", "new_path": "a.py", "diff": "+x"}]
+        return []
+
+    def get(path, **q):
+        if path.endswith("/reviewers"):
+            return [{"user": {"username": "alice"}, "state": "unreviewed"}], {}
+        if path.endswith("/notes"):
+            return [review_request], {}
+        return mr, {}
+
+    real = gitlab.get_all, gitlab.get
+    gitlab.get_all, gitlab.get = get_all, get
+    try:
+        result = server.mr_events(now - timedelta(minutes=10))
+        assert [(e["ref"], e["kind"], e["to"]) for e in result["events"]] == [
+            ("demo/review-test!3", "review_requested", "alice")]
+        assert [(i["project"], i["endpoint"], i["ref"]) for i in result["incomplete"]] == [
+            ("demo/other", "merge_requests", None)]
+
+        proof = server.sign("alice")
+        pending = server.pending_reviews(mine=True, caller="alice", caller_proof=proof)
+        assert [f["ref"] for f in pending["merge_requests"]] == ["demo/review-test!3"]
+        assert [(i["project"], i["ref"]) for i in pending["incomplete"]] == [("demo/other", None)]
+
+        breaches = server.sla_breaches(caller="alice", caller_proof=proof)
+        assert [f["ref"] for f in breaches["merge_requests"]] == ["demo/review-test!3"]
+        assert [(i["project"], i["ref"]) for i in breaches["incomplete"]] == [("demo/other", None)]
+
+        waiting, incomplete = server.waiting()
+        assert [i["ref"] for i in waiting["alice"]] == ["demo/review-test!3"]
+        assert waiting["bob.mm"] == []
+        assert incomplete and all(i["project"] == "demo/other" and i["endpoint"] == "merge_requests"
+                                  for i in incomplete)
+        assert not any(path == "merge_requests" for path in calls)  # no instance-wide listing
+    finally:
+        gitlab.get_all, gitlab.get = real
+
+
+def test_notifier_catchup_windows():
+    """A stale cursor catches up in bounded windows, never DMs expired events, and survives failures."""
+    import urllib.parse
+    from datetime import timedelta, timezone
+
+    from docent_mcp import notify
+
+    now = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc)
+
+    def event(id_, at, kind="approved", ref="demo/other!1", brief=None):
+        return {"id": f"{id_}:alice", "kind": kind, "to": "alice", "by": "@bob.mm", "actor": "bob",
+                "at": at.isoformat(), "ref": ref, "title": "T", "url": "u", "brief": brief}
+
+    old = event(1, now - timedelta(hours=24, minutes=1), brief={"ref": "demo/other!1"})  # expired by policy
+    eligible = event(2, now - timedelta(hours=23), ref="demo/other!2")
+    near = event(3, now - timedelta(minutes=10), ref="demo/other!3")
+    db = _FakeDB()
+    db.cursor_since = now - timedelta(days=3)
+    calls, logs, summarized = [], [], []
+    real = notify.call, notify.log, notify.summarize
+    notify.log = lambda **fields: logs.append(fields)
+    notify.summarize = lambda b: summarized.append(b["ref"]) or "summary"
+
+    def fake_call(method, url, token, body=None, timeout=30):
+        assert not db.in_transaction, "events call ran inside a transaction"
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(url).query))
+        since, until = datetime.fromisoformat(query["since"]), datetime.fromisoformat(query["until"])
+        calls.append((since, until))
+        window_end = min(until, since + notify.EVENT_WINDOW)
+        events = [e for e in (old, eligible, near)
+                  if since < datetime.fromisoformat(e["at"]) <= window_end]
+        return {"events": events, "until": window_end.isoformat(), "incomplete": []}
+
+    notify.call = fake_call
+    try:
+        notify.collect(db, "http://events", "t", {"alice"}, now=now)
+    finally:
+        notify.call, notify.log, notify.summarize = real
+
+    # expired events are skipped before fetching; eligible ones are fetched in bounded windows
+    assert calls[0][0] == now - notify.EVENT_MAX_AGE - notify.OVERLAP
+    assert calls[0][1] <= now - notify.EVENT_MAX_AGE + notify.EVENT_WINDOW
+    assert len(calls) > 1 and all(until - since <= notify.EVENT_WINDOW + notify.OVERLAP for since, until in calls)
+    assert db.cursor_since == now
+    assert any(m.get("msg") == "cursor fast-forwarded past expired events" for m in logs)
+    assert db.outbox["1:alice"]["message"] == notify.STALE  # dedupe marker, never delivered
+    assert db.outbox["2:alice"]["message"] != notify.STALE and db.outbox["3:alice"]["message"] != notify.STALE
+    assert summarized == []  # expired event is never summarized
+
+    # a failure on window 2 leaves window 1 committed; a retry resumes there without loss or duplicates
+    recent1 = event(10, now - timedelta(minutes=90), ref="demo/other!10")
+    recent2 = event(11, now - timedelta(minutes=30), ref="demo/other!11")
+    db2 = _FakeDB()
+    db2.cursor_since = now - timedelta(hours=2)
+    attempts, calls2 = [], []
+
+    def flaky_call(method, url, token, body=None, timeout=30):
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(url).query))
+        since, until = datetime.fromisoformat(query["since"]), datetime.fromisoformat(query["until"])
+        calls2.append((since, until))
+        if len(calls2) == 2:
+            raise RuntimeError("events unavailable")
+        window_end = min(until, since + notify.EVENT_WINDOW)
+        events = [e for e in (recent1, recent2)
+                  if since < datetime.fromisoformat(e["at"]) <= window_end]
+        return {"events": events, "until": window_end.isoformat(), "incomplete": []}
+
+    notify.call = flaky_call
+    try:
+        try:
+            notify.collect(db2, "http://events", "t", {"alice"}, now=now)
+            raise AssertionError("expected failure")
+        except RuntimeError:
+            pass
+        window1_end = db2.cursor_since
+        assert window1_end > now - timedelta(hours=2) and window1_end < now
+        assert sorted(db2.outbox) == ["10:alice"]
+        # retry from the committed cursor: window 1 is not re-fetched, window 2 completes
+        notify.collect(db2, "http://events", "t", {"alice"}, now=now)
+        assert sorted(db2.outbox) == ["10:alice", "11:alice"]
+        assert db2.cursor_since == now
+        assert len(calls2) > 2 and calls2[0][0] < calls2[2][0]  # resumed, not restarted
+    finally:
+        notify.call = real
+
+
+def test_notifier_steps_isolated():
+    """collect/remind failures must not stop deliver (and each failure is logged)."""
+    from docent_mcp import notify
+
+    db = _FakeDB()
+    calls, logs = [], []
+    real = notify.collect, notify.remind, notify.deliver, notify.log
+    notify.log = lambda **fields: logs.append(fields)
+
+    def boom(message):
+        def fail(*args, **kwargs):
+            calls.append(message)
+            raise RuntimeError(f"{message} down")
+        return fail
+
+    try:
+        # collect fails: remind and deliver still run
+        notify.collect = boom("collect")
+        notify.remind = lambda *a, **k: calls.append("remind")
+        notify.deliver = lambda *a, **k: calls.append("deliver")
+        notify.run_once(db, "http://events", "http://waiting", "t", {"alice"}, object())
+        assert calls == ["collect", "remind", "deliver"]
+        assert any(m.get("msg") == "collect failed" and "collect down" in m.get("error", "") for m in logs)
+
+        # remind fails: deliver still runs
+        calls.clear(); logs.clear()
+        notify.collect = lambda *a, **k: calls.append("collect")
+        notify.remind = boom("remind")
+        notify.deliver = lambda *a, **k: calls.append("deliver")
+        notify.run_once(db, "http://events", "http://waiting", "t", {"alice"}, object())
+        assert calls == ["collect", "remind", "deliver"]
+        assert any(m.get("msg") == "remind failed" and "remind down" in m.get("error", "") for m in logs)
+
+        # deliver fails: collect and remind already ran, failure is logged without crashing the loop
+        calls.clear(); logs.clear()
+        notify.collect = lambda *a, **k: calls.append("collect")
+        notify.remind = lambda *a, **k: calls.append("remind")
+        notify.deliver = boom("deliver")
+        notify.run_once(db, "http://events", "http://waiting", "t", {"alice"}, object())
+        assert calls == ["collect", "remind", "deliver"]
+        assert any(m.get("msg") == "deliver failed" and "deliver down" in m.get("error", "") for m in logs)
+    finally:
+        notify.collect, notify.remind, notify.deliver, notify.log = real
+
+
+def test_notifier_catchup_postgres():
+    """Real Postgres: cursor fast-forward, stale markers, windowed catch-up and delivery."""
+    import urllib.parse
+    from datetime import timedelta, timezone
+
+    from docent_mcp import notify
+
+    with _test_database("test_notifier_catchup_postgres") as db:
+        if db is None:
+            return
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        db.execute("INSERT INTO docent_notifier_cursor (id, since) VALUES (1, %s)", (now - timedelta(days=2),))
+        db.commit()
+        stale = {"id": "1:alice", "kind": "commented", "to": "alice", "by": "@bob.mm", "actor": "bob",
+                 "at": (now - timedelta(hours=24, minutes=1)).isoformat(), "ref": "demo/other!1",
+                 "title": "T", "url": "u", "brief": None}
+        eligible = {"id": "2:alice", "kind": "approved", "to": "alice", "by": "@bob.mm", "actor": "bob",
+                    "at": (now - timedelta(hours=23)).isoformat(), "ref": "demo/other!2",
+                    "title": "T", "url": "u", "brief": None}
+        calls = []
+
+        def fake_call(method, url, token, body=None, timeout=30):
+            query = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(url).query))
+            since, until = datetime.fromisoformat(query["since"]), datetime.fromisoformat(query["until"])
+            calls.append((since, until))
+            window_end = min(until, since + notify.EVENT_WINDOW)
+            events = [e for e in (stale, eligible) if since < datetime.fromisoformat(e["at"]) <= window_end]
+            return {"events": events, "until": window_end.isoformat(), "incomplete": []}
+
+        real_call = notify.call
+        notify.call = fake_call
+        try:
+            notify.collect(db, "http://events", "t", {"alice"}, now=now)
+        finally:
+            notify.call = real_call
+        assert db.execute("SELECT since FROM docent_notifier_cursor").fetchone()[0] == now
+        assert calls[0][0] == now - notify.EVENT_MAX_AGE - notify.OVERLAP
+        rows = {r[0]: (r[1], r[2]) for r in db.execute(
+            "SELECT id, message, sent_at FROM docent_notifications").fetchall()}
+        assert rows["1:alice"][0] == notify.STALE and rows["1:alice"][1] is not None
+        assert rows["2:alice"][0] != notify.STALE and rows["2:alice"][1] is None
+
+        sent = []
+
+        class Chat:
+            def dm(self, recipient, text):
+                sent.append((recipient, text))
+
+        notify.deliver(db, Chat(), {"alice"})
+        assert [recipient for recipient, _ in sent] == ["alice"]
+        assert db.execute("SELECT sent_at IS NOT NULL FROM docent_notifications WHERE id = '2:alice'").fetchone()[0]
 
 
 if __name__ == "__main__":
