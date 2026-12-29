@@ -91,10 +91,5 @@ def get_recent(path, stop, **query):
     return _pages(path, stop=stop, **query)
 
 
-def project_of(mr):
-    """Project path of an MR from an instance-wide listing ("group/repo!3" -> "group/repo")."""
-    return mr["references"]["full"].rsplit("!", 1)[0]
-
-
 def mr_path(project, iid, allowed):
     return f"projects/{check_project(project, allowed)}/merge_requests/{int(iid)}"

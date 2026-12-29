@@ -36,7 +36,7 @@ written from plain-code templates. The only AI text is the 🤖 summary line.
 
 | When | DM |
 |---|---|
-| ~1 min after a **review request** or **assignment** | Who asked, a 🤖 2–3 sentence summary (what it changes, where the risk is), then: `+added −removed in N files`, estimated review minutes, pipeline status, lane and first-review deadline in working hours, and a lane warning if one applies. If GitLab omitted or truncated part of the diff, the DM says so and the summary is told not to claim those changes were reviewed. |
+| ~1 min after a **review request** or **assignment** | Who asked, a 🤖 2–3 sentence summary (what it changes, where the risk is), then: `+added −removed in N files`, estimated review minutes, pipeline status, lane and first-review deadline in working hours, and a lane warning if one applies. If GitLab omitted part of the diff, or Docent cut it short for the summary, the DM says so (naming which) and the summary is told not to claim those changes were reviewed. |
 | ~1 min after an MR **leaves draft** | Same, to its pending reviewers and assignees (not the author) |
 | ~1 min after your MR is **approved** | One line |
 | ~1 min after a **push resets your approval** | One line to each approver whose approval was reset. Needs *Remove all approvals when commits are added* in the project settings. |
@@ -103,10 +103,15 @@ The notifier keeps its state in three Postgres tables, created on start:
 | `docent_notifier_runs` | Which reminder slots (digest, SLA) already ran each day |
 | `docent_notifications` | The outbox: one row per DM. Deduplicates, retries a failed DM on each poll for ~20 minutes, and serves as the audit trail. `last_error` says why a DM failed. Rows older than 90 days are deleted. |
 
-`/events` only returns a complete event list. If GitLab pagination can't be completed or a page fails, it returns a
-retryable `503` without `until`; the notifier leaves its cursor untouched and retries on the next poll. Each poll
-commits the queued outbox rows and the cursor together, and network calls (GitLab `/events`, `/waiting`, LLM
-summaries and chat delivery) run outside database transactions.
+`/events` returns one bounded time window (at most an hour) per call and `until` is the end of that window. A
+cursor older than 24 hours first fast-forwards past expired events; events older than 24 hours are recorded as
+`stale` and never DM'd. The notifier catches up window by window, committing the queued outbox rows and the cursor
+together for each window, so a failure resumes from the last completed window without losing eligible events.
+Transient failures return a retryable `503` without `until`; the cursor stays put and the next poll retries.
+A single MR or project whose GitLab listing exceeds 1,000 items is skipped and reported in `incomplete` (and logged)
+instead of failing the rest. Each poll runs `collect`, `remind` and `deliver` independently, so a failure in one
+step cannot block the others; network calls (GitLab `/events`, `/waiting`, LLM summaries and chat delivery) run
+outside database transactions.
 
 ```sql
 select recipient, kind, ref, sent_at, attempts, last_error
@@ -119,13 +124,16 @@ GitLab calls grow with activity, not with the number of repositories:
 
 | What | GitLab calls |
 |---|---|
-| Notifier, each minute | 1 instance-wide MR list + 1 per allowed MR touched in the last ~3 minutes (+1 `/discussions` read for a new thread reply or resolved thread) |
-| "My reviews" | 1 instance-wide list + ~3 per MR waiting for that person |
-| Digest and SLA nudge | 1 per repo + ~3 per open MR, in parallel (`GITLAB_CONCURRENCY`, default 8). 50 repos with 150 MRs take seconds. |
+| Notifier, each minute | 1 MR list per allowed project + 1 per allowed MR touched in the last ~3 minutes (+1 `/discussions` read for a new thread reply or resolved thread) |
+| "My reviews" | 1 MR list per allowed project + ~3 per MR waiting for that person |
+| Digest and SLA nudge | 1 per person, role and allowed project + ~3 per open MR, in parallel (`GITLAB_CONCURRENCY`, default 8). 50 repos with 150 MRs take seconds. |
 
 Every call retries 429 and 5xx responses up to 3 times. Listings are fetched page by page (100 per page); there is
 no silent truncation. If a listing would need more than 10 pages (1,000 items), the client raises
-`IncompletePaginationError`, `/events` returns a retryable `503` and the notifier does not advance its cursor.
-If a system note mentions review, assign or approve but its wording isn't recognised, docent-mcp logs
+`IncompletePaginationError`. Per-MR and per-project listings handle it at that boundary: the affected MR or project
+is skipped (or the DM is sent without its brief), logged, and listed in `incomplete`, while the rest continue.
+Only the caller's allowed projects are ever listed (no instance-wide MR query), so unrelated projects cannot break
+these endpoints. A failed page or `/events` failure returns a retryable `503` and the notifier does not advance its
+cursor. If a system note mentions review, assign or approve but its wording isn't recognised, docent-mcp logs
 `unrecognised system note`. A GitLab upgrade that changes the wording then shows up in the logs instead of the DMs
 silently stopping.
